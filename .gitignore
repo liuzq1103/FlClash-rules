@@ -5,6 +5,7 @@
 /providers/
 merged_*.yml
 merged_*.yaml
+gw树洞.yaml
 
 # Python and test caches
 __pycache__/

@@ -28,6 +28,7 @@ const CUSTOM_RULES = [
   "DOMAIN-SUFFIX,alphafoldserver.com,Ai+",
   "DOMAIN-SUFFIX,google.com,Ai+",
   "DOMAIN-SUFFIX,googleapis.com,Ai+",
+  "DOMAIN-SUFFIX,googleapis.cn,Ai+",
   "DOMAIN-SUFFIX,deepmind.com,Ai+",
   "DOMAIN-SUFFIX,gstatic.com,Ai+",
   "DOMAIN-SUFFIX,googleusercontent.com,Ai+",
@@ -42,6 +43,7 @@ const CUSTOM_RULES = [
   "DOMAIN-SUFFIX,perplexity.ai,Ai+",
   "DOMAIN-SUFFIX,poe.com,Ai+",
   "DOMAIN-SUFFIX,nemoarchive.org,Ai+",
+  "DOMAIN-SUFFIX,sure.am,Ai+",
   "DOMAIN-SUFFIX,github.com,Ai+",
   "DOMAIN-SUFFIX,githubusercontent.com,Ai+",
   "DOMAIN-SUFFIX,githubassets.com,Ai+",
@@ -142,6 +144,13 @@ const LEGACY_AI_AUTO_GROUP = "Ai自动选择";
 const SCHOLAR_GROUP = "学术搜索";
 const ACADEMIC_GROUP = "学术访问";
 const FALLBACK_GROUP = "漏网之鱼";
+
+// The subscription's own Google group. Every domain the airport routes
+// there - its Google rule-set plus anything our own rules do not list - must
+// leave through the same locked US exit as Gemini/Docs/Drive, otherwise the
+// web front-end and the app see different egress IPs. Matching is
+// case-insensitive; the airport in use names the group "Google".
+const GOOGLE_GROUP_NAMES = ["google"];
 
 // Health probe for Ai测速备用. The primary checks the ChatGPT trace endpoint's
 // current HTTP response, not login, region permissions or complete service
@@ -282,6 +291,38 @@ function insertGroupsBeforeAi(config, groups) {
   config["proxy-groups"].splice(aiIndex, 0, ...groups);
 }
 
+// Re-point the subscription's Google group at the AI exit. The member list
+// is replaced instead of extended: mihomo remembers the member a user picked
+// for a group by name, so keeping the old members would let a stale
+// selection (手动选择 / 自动选择) survive the override. Replacing the list
+// makes Ai稳定选择 the default and keeps Ai测速备用 as the manual backup.
+// The old exits stay reachable through the subscription's other groups.
+function configureGoogleGroup(config) {
+  const groups = Array.isArray(config["proxy-groups"]) ? config["proxy-groups"] : [];
+  let rewritten = 0;
+  for (const group of groups) {
+    if (!group || typeof group.name !== "string") continue;
+    if (!GOOGLE_GROUP_NAMES.includes(group.name.trim().toLowerCase())) continue;
+    group.type = "select";
+    group.proxies = [AI_STABLE_GROUP, AI_AUTO_GROUP];
+    // A leftover `use` would let the core merge provider members into the
+    // group, so the Google exit could fall back to a non-US node.
+    for (const key of [
+      "include-all",
+      "include-all-proxies",
+      "include-all-providers",
+      "use",
+      "filter",
+      "exclude-filter",
+      "exclude-type",
+      "default-selected",
+      "empty-fallback",
+    ]) delete group[key];
+    rewritten += 1;
+  }
+  return rewritten;
+}
+
 // Build the AI/Scholar/Academic group set. Inline subscriptions get an
 // explicit node list; proxy-providers subscriptions get use+filter and the
 // core resolves the same nodes at runtime. Both produce an identical group
@@ -403,6 +444,7 @@ function configureGroups(config, warnings) {
 
   removeGeneratedGroups(config);
   configureAiGroups(config, ai, source);
+  configureGoogleGroup(config);
 
   const fallback = groupByName(config, FALLBACK_GROUP);
   if (fallback) {
@@ -546,6 +588,20 @@ function validateResult(config, mode, retainedRules) {
     const fallback = groupByName(config, FALLBACK_GROUP);
     if (fallback && fallback.proxies[0] !== "DIRECT") {
       throw new Error("漏网之鱼 does not prefer DIRECT");
+    }
+
+    const google = config["proxy-groups"].find(
+      (group) =>
+        group &&
+        typeof group.name === "string" &&
+        GOOGLE_GROUP_NAMES.includes(group.name.trim().toLowerCase()),
+    );
+    if (google && (
+      google.type !== "select" ||
+      JSON.stringify(google.proxies) !==
+        JSON.stringify([AI_STABLE_GROUP, AI_AUTO_GROUP])
+    )) {
+      throw new Error("Google group does not use the stable AI exit");
     }
   }
 

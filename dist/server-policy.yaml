@@ -69,6 +69,7 @@ rules:
 - DOMAIN-SUFFIX,alphafoldserver.com,Ai+
 - DOMAIN-SUFFIX,google.com,Ai+
 - DOMAIN-SUFFIX,googleapis.com,Ai+
+- DOMAIN-SUFFIX,googleapis.cn,Ai+
 - DOMAIN-SUFFIX,deepmind.com,Ai+
 - DOMAIN-SUFFIX,gstatic.com,Ai+
 - DOMAIN-SUFFIX,googleusercontent.com,Ai+
@@ -83,6 +84,7 @@ rules:
 - DOMAIN-SUFFIX,perplexity.ai,Ai+
 - DOMAIN-SUFFIX,poe.com,Ai+
 - DOMAIN-SUFFIX,nemoarchive.org,Ai+
+- DOMAIN-SUFFIX,sure.am,Ai+
 - DOMAIN-SUFFIX,github.com,Dev+
 - DOMAIN-SUFFIX,githubusercontent.com,Dev+
 - DOMAIN-SUFFIX,githubassets.com,Dev+

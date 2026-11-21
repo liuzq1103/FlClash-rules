@@ -29,6 +29,12 @@ PROXY_GROUP = "PROXY"
 CUSTOM_PROVIDER_PREFIX = "Custom-"
 SERVER_PROVIDER = "subscription"
 
+# The subscription's own Google group. Every domain the airport routes there
+# - its Google rule-set plus anything our own rules do not list - must leave
+# through the same locked US exit as Gemini/Docs/Drive. Matching is
+# case-insensitive; the airport in use names the group "Google".
+GOOGLE_GROUP_NAMES = ["google"]
+
 # Generated artifacts: the desktop extension script and the server policy.
 ARTIFACT_CLIENT = "client"
 ARTIFACT_SERVER = "server"
@@ -357,6 +363,16 @@ def _group_by_name(config, name):
     return None
 
 
+def _is_google_group(group):
+    """True for the subscription's own Google group, whatever its casing."""
+    if not isinstance(group, dict):
+        return False
+    name = group.get("name")
+    if not isinstance(name, str):
+        return False
+    return name.strip().lower() in GOOGLE_GROUP_NAMES
+
+
 def _eligible_ai_nodes(config):
     proxies = config.get("proxies")
     if not isinstance(proxies, list):
@@ -519,7 +535,49 @@ def configure_ai_groups(config):
         choices = [choice for choice in fallback.get("proxies", []) if choice != "DIRECT"]
         fallback["proxies"] = ["DIRECT"] + choices
         fallback.pop("default-selected", None)
+
+    configure_google_group(config)
     return mode
+
+
+def configure_google_group(config):
+    """Re-point the subscription's Google group at the AI exit.
+
+    The member list is replaced instead of extended: mihomo remembers the
+    member a user picked for a group by name, so a stale selection
+    (手动选择 / 自动选择) would survive an override that only prepends.
+    Replacing the list makes Ai稳定选择 the default and keeps Ai测速备用 as
+    the manual backup; the old exits stay reachable through the
+    subscription's other groups.
+
+    Only called once the AI groups exist, otherwise the rewritten member list
+    would reference a group this config does not define.
+    """
+    groups = config.get("proxy-groups")
+    if not isinstance(groups, list):
+        return 0
+    rewritten = 0
+    for group in groups:
+        if not _is_google_group(group):
+            continue
+        group["type"] = "select"
+        group["proxies"] = [AI_STABLE_GROUP, AI_AUTO_GROUP]
+        # A leftover `use` would let the core merge provider members into the
+        # group, so the Google exit could fall back to a non-US node.
+        for key in (
+            "include-all",
+            "include-all-proxies",
+            "include-all-providers",
+            "use",
+            "filter",
+            "exclude-filter",
+            "exclude-type",
+            "default-selected",
+            "empty-fallback",
+        ):
+            group.pop(key, None)
+        rewritten += 1
+    return rewritten
 
 
 def fix_provider_paths(config):
@@ -760,6 +818,17 @@ def validate_config(config, retained_rules, mode="inline"):
         raise ConfigError(f"{ACADEMIC_GROUP} must prefer DIRECT and keep {AI_GROUP} as backup")
     if not fallback or fallback.get("proxies", [None])[0] != "DIRECT":
         raise ConfigError(f"{FALLBACK_GROUP} must list DIRECT first")
+    for group in groups:
+        if not _is_google_group(group):
+            continue
+        if group.get("type") != "select" or group.get("proxies") != [
+            AI_STABLE_GROUP,
+            AI_AUTO_GROUP,
+        ]:
+            raise ConfigError(
+                f"{group.get('name')} must use the stable AI exit "
+                f"([{AI_STABLE_GROUP}, {AI_AUTO_GROUP}])"
+            )
 
 
 def write_text_atomic(output_path, text):

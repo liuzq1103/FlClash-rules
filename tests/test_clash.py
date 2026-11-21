@@ -492,6 +492,69 @@ class MergeTests(unittest.TestCase):
         twice = clash.apply_customizations(once, self.rule_sets)
         self.assertEqual(once, twice)
 
+    def test_google_group_exits_through_the_stable_ai_selection(self):
+        merged = clash.apply_customizations(sample_config(), self.rule_sets)
+
+        # The airport ships a Google group that points at its own 手动选择 /
+        # 自动选择 groups. Every domain the airport routes there must leave
+        # through the locked US exit instead, so Docs/Drive/Gemini keep one
+        # egress IP.
+        google = clash._group_by_name(merged, "Google")
+        self.assertEqual(google["type"], "select")
+        self.assertEqual(google["proxies"], ["Ai稳定选择", "Ai测速备用"])
+        # The airport's own rule still targets the group, so it inherits the
+        # AI exit.
+        self.assertIn("RULE-SET,Google,Google", merged["rules"])
+
+    def test_google_group_loses_provider_members(self):
+        config = sample_config()
+        google = clash._group_by_name(config, "Google")
+        google["use"] = ["sub"]
+        google["filter"] = "(?i)美国"
+        merged = clash.apply_customizations(config, self.rule_sets)
+
+        # A leftover `use` would let the core merge provider members back in,
+        # so the Google exit could fall back to a non-US node.
+        rewritten = clash._group_by_name(merged, "Google")
+        self.assertEqual(rewritten["proxies"], ["Ai稳定选择", "Ai测速备用"])
+        self.assertNotIn("use", rewritten)
+        self.assertNotIn("filter", rewritten)
+
+    def test_google_group_is_untouched_without_an_ai_exit(self):
+        config = {
+            "proxies": [{"name": "🇭🇰 香港-01", "type": "ss", "server": "hk", "port": 443}],
+            "proxy-groups": [
+                {"name": "自动选择", "type": "url-test", "proxies": ["🇭🇰 香港-01"]},
+                {"name": "Google", "type": "select", "proxies": ["自动选择"]},
+                {"name": "漏网之鱼", "type": "select", "proxies": ["自动选择", "DIRECT"]},
+            ],
+            "rule-providers": {},
+            "rules": ["MATCH,漏网之鱼"],
+        }
+        merged = clash.apply_customizations(config, self.rule_sets)
+
+        # No AI group was built, so pointing Google at one would leave a
+        # dangling member.
+        self.assertEqual(
+            clash._group_by_name(merged, "Google")["proxies"], ["自动选择"]
+        )
+
+    def test_google_api_zone_precedes_the_airport_rule(self):
+        config = sample_config()
+        config["proxy-groups"].append(
+            {"name": "全球代理", "type": "select", "proxies": ["手动选择"]}
+        )
+        config["rules"].insert(0, "DOMAIN-SUFFIX,services.googleapis.cn,全球代理")
+        merged = clash.apply_customizations(config, self.rule_sets)
+
+        rules = merged["rules"]
+        self.assertIn("DOMAIN-SUFFIX,googleapis.cn,Ai+", rules)
+        self.assertIn("DOMAIN-SUFFIX,services.googleapis.cn,全球代理", rules)
+        self.assertLess(
+            rules.index("DOMAIN-SUFFIX,googleapis.cn,Ai+"),
+            rules.index("DOMAIN-SUFFIX,services.googleapis.cn,全球代理"),
+        )
+
     def test_provider_subscription_gets_the_same_group_shape(self):
         config = {
             "proxy-providers": {"sub": {"type": "http", "url": "https://example.test/sub"}},

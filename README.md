@@ -48,6 +48,7 @@
 | 订阅仍引用旧的 `Ai自动选择` 组 | 该组**保留不删**（只有没人引用时才清理），避免留下悬空引用导致整个订阅加载失败 |
 | 没有 `漏网之鱼` | 跳过兜底调整，其余照做 |
 | 整个 `proxy-groups` 缺失 | 只注入 DIRECT/REJECT 类规则 |
+| 订阅自带 `Google` 分组 | 改写为 `[Ai稳定选择, Ai测速备用]`，机场自带 Google 规则集命中的域名与本项目自列的 Google 域名走同一出口 |
 | 组名重复等无法修复的问题 | 返回原始配置，并把完整 stack 打到 console |
 
 `AI_EXCLUDE` 专门剔除机场塞进来的信息行，已覆盖多家机场的写法：`剩余流量: 876.18 GB`、`距离下次重置剩余：24 天`、`套餐到期：2027-10-08`、`过期时间：...`、`官网 xxx.invalid 群组 t.me/...`、`【官网】xxx.invalid`、`Expire20270818`、`Expire:`、`Traffic:`、`Sync:`、`🇺🇳 官网 …`。
@@ -166,11 +167,22 @@ FlClash 的脚本是与订阅关联的，不要只在“工具 → 进阶配置 
 
 只包含 `Ai稳定选择` 和 `Ai测速备用`，前者默认优先。不会引用可能间接选中香港节点的原始“手动选择”组。
 
+### `Google`（订阅自带分组）
+
+机场订阅通常自带一个 `Google` 分组（`RULE-SET,Google,Google` 指向它），默认走机场自己的“手动选择 / 自动选择”，出口 IP 与 Gemini 不一致。覆写脚本会把它**原地改写**为 `[Ai稳定选择, Ai测速备用]`：
+
+- 成员列表是**替换**而不是前插。mihomo 会按组名记住用户上次选择的成员，如果保留旧成员，客户端里残留的 `手动选择` 会被继续使用，改写就不会生效。
+- 旧出口仍然保留在订阅自带的 `手动选择` / `自动选择` 里，需要时可手动切回，只是 Google 分组不再指向它们。
+- 该组原有的 `use` / `filter` / `include-all*` 会一并删除，否则内核会在运行时把 provider 节点重新并进分组，Google 出口可能退回到非美国节点。
+- 只有在 `Ai稳定选择` 确实生成时才会改写。订阅里没有可用美国节点时（降级模式）保持原样，避免留下悬空成员让 mihomo 拒绝整个订阅。
+
 ### `学术搜索`
 
 仅接管 `scholar.google.com` 和 `scholar.google.com.hk`，并与 `Ai+` 共用 `Ai稳定选择`，避免搜索过程中频繁切换出口 IP。
 
 Google 系其余流量统一由 `DOMAIN-SUFFIX,google.com`（以及 `googleapis.com`、`gstatic.com`、`googleusercontent.com`、`ggpht.com`、`deepmind.com`）走 `Ai+`，覆盖 Gemini / AI Studio / Colab / NotebookLM / Docs / Drive，并保证 Gemini 会话全程同一出口 IP。Scholar 因为在规则顺序里排在前面，仍然进入 `学术搜索`；YouTube 不受影响。
+
+机场自带的 Google 规则集可能覆盖比上表更多的域名（例如 `googleapis.cn`、`gvt1.com`、`blogspot` 一类）。这部分流量命中机场原始规则后进入 `Google` 分组，因此也被改写后的分组接管，最终与上面这些域名共用同一个 `Ai稳定选择` 出口。机场把 `services.googleapis.cn` 指向 `全球代理` 一类的自定义规则会被本项目的 `DOMAIN-SUFFIX,googleapis.cn` 提前命中（自定义规则排在订阅原始规则之前），同样走 `Ai+`。
 
 ### `学术访问`
 
@@ -252,6 +264,8 @@ payload:
 
 修改节点筛选规则时，`clash.py` 与 `templates/override.js.tpl` 必须同步改：白名单 `AI_INCLUDE_FILTER` / `AI_INCLUDE_SOURCE`、信息行 `AI_EXCLUDE_FILTER` / `AI_EXCLUDE_SOURCE`、服务器 `Dev+` 的 `DEV_INCLUDE_FILTER`。
 
+换机场后如果新订阅的 Google 分组不叫 `Google`（大小写不敏感），在 `clash.py` 与 `templates/override.js.tpl` 里同步给 `GOOGLE_GROUP_NAMES` 加上新组名；不改的话该机场的 Google 分组会保持原样，只有本项目显式列出的 Google 域名走 `Ai+`。
+
 修改 Tailscale：
 
 ```yaml
@@ -292,6 +306,7 @@ node --test tests/*.js
 - 修复原订阅 `Apple` 与 `AppleDev` provider 缓存路径冲突。
 - `漏网之鱼` 将 `DIRECT` 放在第一项，但保留原有其他选择。
 - ChatGPT 核心域名由本项目明确接管，不再完全依赖订阅的远程 OpenAI provider。
+- 订阅自带的 `Google` 分组被原地改写为 `[Ai稳定选择, Ai测速备用]`：机场 Google 规则集命中的域名不再走机场的“手动选择”，与 Gemini / Docs / Drive 共用同一美国出口；成员列表整体替换，避免客户端记住的旧选择继续生效。
 - Science、PNAS、Oxford Academic、Taylor & Francis 和 Cell 改为 `学术访问`：默认恢复直连和机构 IP，需要处理 Cloudflare Challenge 时可一键切到 `Ai+`，不再永久占用代理出口。
 - 原 `Ai自动选择` 被替换为“人工稳定出口优先、ChatGPT 测速备用”，避免只因 Google 延迟变化切换 AI 公网 IP。
 - Claude 修复：补齐 `claude.ai`（Anthropic 主域/网页入口，此前实测直连会跳转 `claude.com/app-unavailable-in-region`）、`anthropic.com`、`claudeusercontent.com`；旧注释“订阅已覆盖 claude.ai”是错误的，已删除。

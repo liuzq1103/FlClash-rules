@@ -286,6 +286,77 @@ test("extension is idempotent", () => {
   assert.deepEqual(plain(twice), plain(once));
 });
 
+test("the subscription Google group exits through the stable AI selection", () => {
+  const { main } = loadMain();
+  const result = main(sampleConfig());
+
+  // The airport ships a Google group that points at its own 手动选择 /
+  // 自动选择 groups. Every domain the airport routes there must leave through
+  // the locked US exit instead, so Docs/Drive/Gemini keep one egress IP.
+  const google = byName(result, "Google");
+  assert.equal(google.type, "select");
+  assert.deepEqual(plain(google.proxies), ["Ai稳定选择", "Ai测速备用"]);
+  // The airport's own rule still targets the group, so it inherits the exit.
+  assert.ok(result.rules.includes("RULE-SET,Google,Google"));
+  assertFullyLoadable(result);
+});
+
+test("a Google group built from providers loses the provider members", () => {
+  const { main } = loadMain();
+  const config = sampleConfig();
+  const google = byName(config, "Google");
+  google.use = ["sub"];
+  google.filter = "(?i)美国";
+  const result = main(config);
+
+  // A leftover `use` would let the core merge provider members back in, so
+  // the Google exit could fall back to a non-US node.
+  const rewritten = byName(result, "Google");
+  assert.deepEqual(plain(rewritten.proxies), ["Ai稳定选择", "Ai测速备用"]);
+  assert.equal(rewritten.use, undefined);
+  assert.equal(rewritten.filter, undefined);
+});
+
+test("a Google group survives untouched when no AI exit exists", () => {
+  const { main } = loadMain();
+  const config = {
+    proxies: [{ name: "🇭🇰 香港-01", type: "ss", server: "hk.example", port: 443 }],
+    "proxy-groups": [
+      { name: "自动选择", type: "url-test", proxies: ["🇭🇰 香港-01"] },
+      { name: "Google", type: "select", proxies: ["自动选择"] },
+      { name: "漏网之鱼", type: "select", proxies: ["自动选择", "DIRECT"] },
+    ],
+    "rule-providers": {},
+    rules: ["MATCH,漏网之鱼"],
+  };
+  const result = main(config);
+
+  // No AI group was built, so pointing Google at one would leave a dangling
+  // member and mihomo would refuse the whole config.
+  assert.deepEqual(plain(byName(result, "Google").proxies), ["自动选择"]);
+  assertFullyLoadable(result);
+});
+
+test("the Google API zone is claimed before the airport's own rule", () => {
+  const { main } = loadMain();
+  const config = sampleConfig();
+  config["proxy-groups"].push({
+    name: "全球代理",
+    type: "select",
+    proxies: ["手动选择"],
+  });
+  config.rules.unshift("DOMAIN-SUFFIX,services.googleapis.cn,全球代理");
+  const result = main(config);
+
+  const custom = result.rules.indexOf("DOMAIN-SUFFIX,googleapis.cn,Ai+");
+  const airport = result.rules.indexOf(
+    "DOMAIN-SUFFIX,services.googleapis.cn,全球代理",
+  );
+  assert.ok(custom !== -1, "custom Google API rule is missing");
+  assert.ok(airport !== -1, "the airport rule was dropped instead of overridden");
+  assert.ok(custom < airport, "the airport rule would win the first match");
+});
+
 test("a different airport without Ai+ gets the group created", () => {
   const errors = [];
   const { main, customRules } = loadMain(errors);

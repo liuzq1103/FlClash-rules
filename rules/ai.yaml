@@ -23,6 +23,10 @@ payload:
   # index.yml (mihomo is first-match, so the exact DOMAIN wins).
   - DOMAIN-SUFFIX,google.com
   - DOMAIN-SUFFIX,googleapis.com
+  # The airport sends services.googleapis.cn (and the rest of the .cn Google
+  # API zone) to a global group of its own. Listing the zone here keeps every
+  # Google request on the same exit as Gemini/Docs.
+  - DOMAIN-SUFFIX,googleapis.cn
   - DOMAIN-SUFFIX,deepmind.com
   - DOMAIN-SUFFIX,gstatic.com
   - DOMAIN-SUFFIX,googleusercontent.com
@@ -46,3 +50,4 @@ payload:
   - DOMAIN-SUFFIX,perplexity.ai
   - DOMAIN-SUFFIX,poe.com
   - DOMAIN-SUFFIX,nemoarchive.org
+  - DOMAIN-SUFFIX,sure.am

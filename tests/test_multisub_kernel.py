@@ -34,8 +34,11 @@ class Probe(http.server.BaseHTTPRequestHandler):
 
     def do_HEAD(self):
         status = 204 if self.path.endswith("/bulk") else 200
-        self.send_response(status if self.server.healthy else 503)
+        healthy = self.server.healthy
+        self.send_response(status if healthy else 503)
         self.end_headers()
+        if not healthy and status == 204:
+            self.server.bulk_failed.set()
 
     def log_message(self, *args):
         pass
@@ -70,8 +73,10 @@ class KernelTests(unittest.TestCase):
     def write(self, name, value):
         (self.home / name).write_text(yaml.safe_dump(value, allow_unicode=True), encoding="utf8")
 
-    def provider(self, key, port, american=True):
-        names = ["fixture JP", "fixture US traffic 555"]
+    def provider(self, key, port, american=True, info_only=False):
+        names = ["fixture US traffic 555"]
+        if not info_only:
+            names.append("fixture JP")
         if american:
             names.append("fixture US 01")
         self.write(key + ".yaml", {"proxies": [
@@ -85,16 +90,17 @@ class KernelTests(unittest.TestCase):
         self.write("config.yaml", self.config)
         subprocess.run(self.command + ["-t"], check=True, cwd=self.home, timeout=15)
 
-    def start(self, american):
+    def start(self, american, info_only=()):
         servers = {}
         for key in ("gw", "nano"):
             server = http.server.ThreadingHTTPServer((LOOPBACK, 0), Probe)
             server.healthy = True
+            server.bulk_failed = threading.Event()
             self.stack.callback(server.server_close)
             threading.Thread(target=server.serve_forever, daemon=True).start()
             self.stack.callback(server.shutdown)
             servers[key] = server
-            self.provider(key, server.server_port, key in american)
+            self.provider(key, server.server_port, key in american, key in info_only)
         with socket.socket() as listener:
             listener.bind((LOOPBACK, 0))
             self.controller = listener.getsockname()[1]
@@ -142,6 +148,25 @@ class KernelTests(unittest.TestCase):
         self.start({"nano"})
         self.expect("美国·gw", "all", ["REJECT"])
         self.expect("美国自动回退", "now", "[nano] fixture US 01")
+
+    def test_empty_bulk_source_stays_on_nano_and_rejects(self):
+        self.start({"gw"}, info_only={"nano"})
+        self.expect("美国自动回退", "now", "[gw] fixture US 01")
+        self.expect("大流量-nano", "all", ["REJECT"])
+        self.expect("大流量-nano", "now", "REJECT")
+        self.expect("大流量", "now", "大流量-nano")
+
+    def test_unhealthy_bulk_source_does_not_switch_to_gw(self):
+        servers = self.start({"gw"})
+        self.expect("大流量", "now", "大流量-nano")
+        self.expect("大流量-gw", "all", ["[gw] fixture JP", "[gw] fixture US 01"])
+        nano = servers["nano"]
+        nano.healthy = False
+        for attempt in range(2):
+            nano.bulk_failed.clear()
+            self.assertTrue(nano.bulk_failed.wait(10), f"missing bulk probe {attempt + 1}")
+            self.expect("大流量", "now", "大流量-nano")
+        self.expect("大流量-nano", "all", ["[nano] fixture JP"])
 
     def test_same_names_failover_and_recovery(self):
         servers = self.start({"gw", "nano"})

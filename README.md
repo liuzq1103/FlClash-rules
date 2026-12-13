@@ -39,6 +39,8 @@ python tools/scan_secrets.py
 
 可选内核测试使用 PATH 中的 `mihomo`，也可先把环境变量 `MIHOMO_BIN` 设为可信内核的绝对路径。没有内核时内核测试跳过。测试只在临时目录使用合成文件来源与本机回环代理。`-t` 只验证配置解析。跨版本回归需要本地 `v1.1.1-pre-cleanup` 标签，缺少时对应测试跳过。历史扫描范围限本机 Git 可达对象，浅克隆不能代表完整历史。
 
+安全扫描先检查 Git 跟踪路径和历史路径。遇到疑似私有路径、未列入公开范围的 YAML 或工作树中的链接时停止，不能将中止视为通过。扫描不遍历本地未跟踪文件。零命中只说明未匹配已知特征，无法判断历史样例的真实来源。
+
 ## 维护规则
 
 - `rules/index.yml` 确定公共规则顺序和客户端、服务器目标。编辑相应 `rules/*.yaml` 的 `payload`，例如在 `rules/academic.yaml` 中增加 `- DOMAIN-SUFFIX,journal.example`。不要在 payload 里写目标组。
@@ -105,12 +107,12 @@ git worktree add --detach ../FlClash-rollback v1.1.1-pre-cleanup
 | 订阅没有 `Ai+` 组 | 脚本**新建**一个（放在 `漏网之鱼` 之前），AI/Scholar/Academic 规则照常生效 |
 | 机场把 `Ai+` 定义成 url-test 或带 `use`+`filter` | 强制改回 `select` 并清掉 `use`/`filter`（否则未过滤的 provider 节点会混进 `Ai+`），再挂稳定组与测速组 |
 | 只有 `proxy-providers` | 同样建三段式组，用 `use` + `filter` 让内核运行时拉取美国节点，人工仍可在 `Ai稳定选择` 挑选 |
-| 没有任何可用美国节点 | 只注入 DIRECT/REJECT 类规则（广告、直连、Tailscale），AI 相关规则**跳过而不是指向不存在的组** |
+| 无匹配内联节点且无来源 | 不建组，跳过找不到目标的规则。若已有同名目标，仍可能使用该目标，存在直连风险 |
 | 订阅仍引用旧的 `Ai自动选择` 组 | 该组**保留不删**（只有没人引用时才清理），避免留下悬空引用导致整个订阅加载失败 |
 | 没有 `漏网之鱼` | 跳过兜底调整，其余照做 |
 | 整个 `proxy-groups` 缺失 | 只注入 DIRECT/REJECT 类规则 |
-| 订阅自带 `Google` 分组 | 改写为 `[Ai稳定选择, Ai测速备用]`，机场自带 Google 规则集命中的域名与本项目自列的 Google 域名走同一出口 |
-| 组名重复等无法修复的问题 | 返回原始配置，并把完整 stack 打到 console |
+| 订阅自带 `Google` 分组 | 成功建组时改写为 `[Ai稳定选择, Ai测速备用]`，与 `Ai+` 共用候选组 |
+| 组名重复等无法修复的问题 | 单源返回原始配置，控制台可用时只记录固定诊断和调用位置 |
 
 `AI_EXCLUDE` 专门剔除机场塞进来的信息行，已覆盖多家机场的写法：`剩余流量: 876.18 GB`、`距离下次重置剩余：24 天`、`套餐到期：2027-10-08`、`过期时间：...`、`官网 xxx.invalid 群组 t.me/...`、`【官网】xxx.invalid`、`Expire20270818`、`Expire:`、`Traffic:`、`Sync:`、`🇺🇳 官网 …`。
 
@@ -232,7 +234,7 @@ FlClash 的脚本是与订阅关联的，不要只在“工具 → 进阶配置 
 
 机场订阅通常自带一个 `Google` 分组（`RULE-SET,Google,Google` 指向它），默认走机场自己的“手动选择 / 自动选择”，出口 IP 与 Gemini 不一致。覆写脚本会把它**原地改写**为 `[Ai稳定选择, Ai测速备用]`：
 
-- 成员列表是**替换**而不是前插。mihomo 会按组名记住用户上次选择的成员，如果保留旧成员，客户端里残留的 `手动选择` 会被继续使用，改写就不会生效。
+- 脚本替换原成员列表。启用后请核对当前选择，尚未在客户端验证重启后的恢复行为。
 - 旧出口仍然保留在订阅自带的 `手动选择` / `自动选择` 里，需要时可手动切回，只是 Google 分组不再指向它们。
 - 该组原有的 `use` / `filter` / `include-all*` 会一并删除，否则内核会在运行时把 provider 节点重新并进分组，Google 出口可能退回到非美国节点。
 - 只有在 `Ai稳定选择` 确实生成时才会改写。订阅里没有可用美国节点时（降级模式）保持原样，避免留下悬空成员让 mihomo 拒绝整个订阅。
@@ -241,7 +243,7 @@ FlClash 的脚本是与订阅关联的，不要只在“工具 → 进阶配置 
 
 仅接管 `scholar.google.com` 和 `scholar.google.com.hk`，并与 `Ai+` 共用 `Ai稳定选择`，避免搜索过程中频繁切换出口 IP。
 
-Google 系其余流量统一由 `DOMAIN-SUFFIX,google.com`（以及 `googleapis.com`、`gstatic.com`、`googleusercontent.com`、`ggpht.com`、`deepmind.com`）走 `Ai+`，覆盖 Gemini / AI Studio / Colab / NotebookLM / Docs / Drive，并保证 Gemini 会话全程同一出口 IP。Scholar 因为在规则顺序里排在前面，仍然进入 `学术搜索`；YouTube 不受影响。
+在单源正常建组时，`google.com`、`googleapis.com`、`gstatic.com`、`googleusercontent.com`、`ggpht.com`、`deepmind.com` 等后缀指向 `Ai+`。Scholar 的精确规则排在通配之前，仍然进入 `学术搜索`。单源没有多源的视频例外。共用候选组不能保证会话期间公网 IP 不变。
 
 机场自带的 Google 规则集可能覆盖比上表更多的域名（例如 `googleapis.cn`、`gvt1.com`、`blogspot` 一类）。这部分流量命中机场原始规则后进入 `Google` 分组，因此也被改写后的分组接管，最终与上面这些域名共用同一个 `Ai稳定选择` 出口。机场把 `services.googleapis.cn` 指向 `全球代理` 一类的自定义规则会被本项目的 `DOMAIN-SUFFIX,googleapis.cn` 提前命中（自定义规则排在订阅原始规则之前），同样走 `Ai+`。
 

@@ -3,6 +3,14 @@
 /input/
 /output/
 /providers/
+base.yaml
+*.local.yaml
+secrets.yaml
+/.worktrees/
+/订阅来源/
+/FlClash/
+/Mihomo/
+/policy.yaml
 merged_*.yml
 merged_*.yaml
 gw树洞.yaml

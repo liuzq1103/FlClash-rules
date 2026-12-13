@@ -1,8 +1,67 @@
-# FlClash 自定义分流规则
+# FlClash 单订阅与多订阅分流
+
+日常只需维护一份脚本 [dist/override.js](dist/override.js)。已有订阅继续使用原配置。要同时使用两家来源，另建一份私有配置，在 FlClash 中切换配置即可回退。脚本不会读取其他已安装订阅。
+
+> 当前为候选版本。单源无可用美国节点时的保护仍待三方复核，不能保证此时 AI 流量一定被阻断。实际客户端导入、重启后的选择恢复、真实来源的探测结果尚未验证。请先预览并保留原配置。
+
+## 安装到 FlClash
+
+1. 保留现有配置和脚本。新建一份脚本，从本地导入 `dist/override.js` 或粘贴其全文并保存。后续更新脚本需重新导入或手动同步。
+2. **单订阅**直接使用原订阅。**多订阅**把 [base.example.yaml](base.example.yaml) 复制到仓库外的私有目录，命名为 `base.yaml`。仅在个人设备上将两个 `REPLACE_…` 占位值换成各自的 HTTPS 来源，保留引号。`gw` 用于首选美国出口，`nano` 承担大流量。不要分享私有文件、预览、缓存或包含它们的截图。
+3. 多订阅时将 `base.yaml` 作为普通文件配置导入，不选自定义配置。打开目标配置的覆写设置，选“脚本”，绑定新脚本并保存。不要同时叠加两套覆写。不同版本的菜单名称可能不同。
+4. 切换前预览。普通订阅应保留上游组和末尾规则。多订阅应有 `Ai+`、`学术访问`、`大流量`、`漏网之鱼`，末条为 `MATCH,漏网之鱼`。若预览可见标记，应为 `__flclashRules.applied = true`，多源模式为 `multi-provider`。若只看到 `MATCH,REJECT`、来源缺失或组不匹配，**不要启用**。检查脚本绑定、标记、来源键名及占位值。
+5. 使用规则模式。切换后检查 `大流量` 选中 `大流量-nano`，`Ai+` 选中 `Ai稳定选择`，后者默认 `美国自动回退`。从单源转来时重新检查手动选择，前缀会改变节点显示名。
+
+| 多源流量 | 默认路径 | 可手动选择 |
+|---|---|---|
+| AI、Google、Scholar | gw 美国节点，故障时尝试 nano 美国节点 | 分来源美国测速、指定美国节点、跨来源美国测速 |
+| YouTube、`dl.google.com`、八项开发服务 | 大流量-nano | 大流量-gw 或 DIRECT，禁止自动转 gw |
+| 学术访问 | DIRECT | Ai+ |
+| 未匹配 | DIRECT | 大流量或 Ai+ |
+
+美国节点按名称白名单筛选，不能保证实际地理位置。多源过滤后空池拒绝连接，所有候选都探测失败时内核可能重试首项。两者不同。探针成功也不能证明特定账号可用。多源仅使用来源节点，不继承两家上游分组和规则。Google 登录和视频出口可能不同。查看 [离线拓扑](topology.html) 可模拟切换。
+
+## 构建与测试
+
+已有脚本可以直接安装。修改规则或程序时，在仓库根目录使用 Python、Node.js 和 Git。开发环境使用 Python 3.9、PyYAML 6 和 Node.js 24。Windows PowerShell 命令如下。
+
+```powershell
+python -m pip install -r requirements.txt
+python clash.py --check-rules
+python clash.py
+python clash.py --check
+node --test tests/*.js
+python -m unittest discover -s tests
+python tools/scan_secrets.py
+```
+
+可选内核测试使用 PATH 中的 `mihomo`，也可先把环境变量 `MIHOMO_BIN` 设为可信内核的绝对路径。没有内核时内核测试跳过。测试只在临时目录使用合成文件来源与本机回环代理。`-t` 只验证配置解析。跨版本回归需要本地 `v1.1.1-pre-cleanup` 标签，缺少时对应测试跳过。历史扫描范围限本机 Git 可达对象，浅克隆不能代表完整历史。
+
+## 维护规则
+
+- `rules/index.yml` 确定公共规则顺序和客户端、服务器目标。编辑相应 `rules/*.yaml` 的 `payload`，例如在 `rules/academic.yaml` 中增加 `- DOMAIN-SUFFIX,journal.example`。不要在 payload 里写目标组。
+- `rules/multisub.yaml` 只影响多源。`exceptions` 在 Google 通配前转大流量，`bulk` 必须逐字对应 `rules/dev.yaml` 中已有的开发条件，`private` 放本地直连，`final` 是最后兜底。Scholar 在多源统一归入 Ai+。
+- `templates/override.js.tpl` 与 `clash.py` 是构建源。修改后重新构建并运行测试，检查 `git diff -- rules dist`。手改 `dist/override.js` 会在下次构建时被覆盖。
+- 将规则新增、删除、改目标和移动逐条记录在 [RULES-CHANGELOG.md](RULES-CHANGELOG.md)，写明源文件、生成物行号和原因。只暂存对应规则、生成物与规则日志，独立使用 `rules:` 提交。不要将私有配置纳入 Git。
+- `tests/` 保存回归与内核夹具，`reviews/` 保存独立审核与对账，`reports/` 保存清理与验证记录。详见 [设计](DESIGN.md)、[变更记录](CHANGELOG.md) 和 [设计偏离](DESIGN-DELTA.md)。
+
+## 回滚
+
+多源故障时，先切回原订阅。只解除多源脚本绑定会留下拒绝所有流量的占位规则。单源可恢复原脚本或解除绑定。需要取回原版脚本时，在含回滚标签的本地仓库执行以下命令，随后从新目录导入旧文件。
+
+```powershell
+git worktree add --detach ../FlClash-rollback v1.1.1-pre-cleanup
+```
+
+回滚点对应现用 131 条规则。公开旧标签 `v1.1.1` 只有 129 条，不能互换。合并前先保存原目录中未提交的 README、CI 和忽略表改动。不要对有未保存资料的目录执行强制重置。
+
+## 单订阅与服务器参考
+
+以下沿用原项目单订阅和服务器说明。有关 `学术搜索`、上游组和原始末条规则的描述仅适用于单订阅。
 
 本项目把代理订阅当作动态节点源，把自定义规则同时编译成 Clash Verge Rev / FlClash 可用的 **JavaScript 扩展脚本**，以及服务器用户级 Mihomo 可用的**无秘密策略片段**。客户端或服务器 provider 更新后都会基于最新节点工作，仓库不复制、不保存完整订阅配置。
 
-> 主客户端推荐 Clash Verge Rev。FlClash 使用“脚本”覆写模式；不要使用“自定义 → 一键填入”保存整套节点和策略组，后者是静态副本，节点名称变化后容易失效。
+> FlClash 使用“脚本”覆写模式。不要使用“自定义 → 一键填入”保存整套节点和策略组，后者是静态副本，节点名称变化后容易失效。
 
 > 项目边界：本仓库 `D:\Desktop\技术\FlClash` 只负责规则源与 PC/服务器策略
 > 生成物。服务器端用户服务和 Shell 控制器位于独立仓库
@@ -353,11 +412,7 @@ git ls-files
 
 `git ls-files` 不应出现 `local/`、订阅 YAML、节点服务器、UUID、密码、订阅令牌、provider 缓存或合并成品。
 
-```powershell
-git add -- rules templates dist README.md clash.py tests .github .gitignore requirements.txt
-git commit -m "Add subscription extension workflow"
-git push
-```
+使用 `git diff --cached` 复查暂存差异。仅在确认需要同步时由仓库维护者推送。
 
 `Loyalsoldier/clash-rules` 等公共项目提供通用的国内外、广告、GFW 和 IP 分类；代理订阅通常已经包含同类 provider。本项目只维护明确的学术、AI 与 Tailscale 分流诉求，避免整套重复引入造成冲突。
 

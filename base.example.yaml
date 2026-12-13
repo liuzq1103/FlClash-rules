@@ -1,0 +1,16 @@
+x-flclash-multisub: true
+mode: rule
+proxy-providers:
+  gw:
+    type: http
+    url: "REPLACE_GW_LOCALLY"
+    interval: 86400
+    proxy: DIRECT
+  nano:
+    type: http
+    url: "REPLACE_NANO_LOCALLY"
+    interval: 86400
+    proxy: DIRECT
+proxy-groups: []
+rules:
+  - MATCH,REJECT

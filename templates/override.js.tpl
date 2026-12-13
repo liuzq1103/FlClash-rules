@@ -12,6 +12,7 @@ const LEGACY_AI_AUTO_GROUP = "Ai自动选择";
 const SCHOLAR_GROUP = "学术搜索";
 const ACADEMIC_GROUP = "学术访问";
 const FALLBACK_GROUP = "漏网之鱼";
+const CREATED_AI_WARNING = `subscription had no ${AI_GROUP} group; created it`;
 
 // The subscription's own Google group. Every domain the airport routes
 // there - its Google rule-set plus anything our own rules do not list - must
@@ -307,7 +308,7 @@ function configureGroups(config, warnings) {
       (group) => group && group.name === FALLBACK_GROUP,
     );
     groups.splice(fallbackIndex === -1 ? groups.length : fallbackIndex, 0, ai);
-    warnings.push(`subscription had no ${AI_GROUP} group; created it`);
+    warnings.push(CREATED_AI_WARNING);
   }
 
   removeGeneratedGroups(config);
@@ -507,11 +508,19 @@ function main(config) {
   try {
     if (!config || typeof config !== "object") throw new Error("invalid subscription config");
     const next = JSON.parse(JSON.stringify(config));
+    const prior = next.__flclashRules;
     delete next.__flclashRules;
     fixProviderPaths(next);
     const mode = configureGroups(next, warnings);
     const retained = configureRules(next, warnings);
     validateResult(next, mode, retained);
+    if ((mode === "inline" || mode === "provider") &&
+        prior && prior.applied === true && prior.version === SCRIPT_VERSION &&
+        prior.mode === mode && prior.rules === retained.length &&
+        Array.isArray(prior.warnings) && prior.warnings[0] === CREATED_AI_WARNING &&
+        !warnings.includes(CREATED_AI_WARNING)) {
+      warnings.unshift(CREATED_AI_WARNING);
+    }
     // Visible application marker: check the subscription preview for
     // __flclashRules.applied to distinguish "override applied" (possibly
     // degraded - read warnings) from "override crashed and returned the
@@ -526,8 +535,8 @@ function main(config) {
     return next;
   } catch (error) {
     if (typeof console !== "undefined" && typeof console.error === "function") {
-      const detail = error && error.stack ? error.stack : `${error && error.message}`;
-      console.error(`[FlClash rules] extension skipped: ${detail}`);
+      const diagnostic = new Error("extension skipped at main");
+      console.error(diagnostic.stack || diagnostic.message);
     }
     return original;
   }

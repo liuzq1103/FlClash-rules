@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>FlClash · 多订阅路径演示</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f3f6f5;color:#153133;font:16px/1.65 system-ui,"Microsoft YaHei",sans-serif}
+main{max-width:1070px;margin:auto;padding:40px 24px}
+header,.row{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+small,label,dt{font-size:13px;font-weight:600;color:#496569}
+h1{font-size:clamp(26px,4vw,40px);line-height:1.2;letter-spacing:-1px;margin:10px 0}
+h2{font-size:18px;margin:0 0 16px}
+p{margin:8px 0;color:#496569;font-size:14px}
+.stamp{font:600 12px monospace;color:#006b60;border:1px solid #90c7b8;border-radius:24px;padding:6px 13px}
+article,section,aside{border:1px solid #d7e2df;border-radius:18px;background:white;padding:24px}
+.grid{display:grid;grid-template-columns:310px 1fr;gap:18px;margin:26px 0 18px}
+label{display:block;margin:14px 0 6px}
+select{display:block;border:1px solid #c2d5d1;color:inherit;background:white;border-radius:10px;padding:10px;width:100%;font:inherit;font-size:14px}
+button{border:0;color:#006b60;cursor:pointer;background:transparent;font-size:14px;font-weight:bold}
+button:hover{text-decoration:underline}
+button:focus-visible,select:focus-visible{outline:3px solid #ef9a47}
+article{background:#102e32;color:#f8ffff;border:0;padding:30px}
+article small,article p{color:#b7d7d5}
+ol{padding:0;list-style:none;counter-reset:stages}
+li{display:flex;align-items:center;gap:14px;position:relative;padding:9px 0;font-weight:600;counter-increment:stages}
+li:before{content:counter(stages,decimal-leading-zero);font:13px monospace;border:1px solid #598483;border-radius:50%;width:32px;height:32px;display:grid;place-items:center;color:#a1e7d0}
+li+li:after{content:"";position:absolute;left:16px;height:18px;top:-9px;border-left:1px solid #598483}
+#exit{font-size:24px;font-weight:700;color:#90e7c3;border-top:1px solid #345356;padding-top:16px}
+#exit.warn{color:#ffbf8f}
+dl{display:grid;grid-template-columns:repeat(3,1fr);gap:24px;margin:0}
+dd{font-size:14px;margin:4px 0}
+footer{font-size:13px;color:#496569;margin-top:18px}
+@media(max-width:740px){.grid,dl{grid-template-columns:1fr}main{padding:22px 14px}article,section,aside{padding:20px}dl{gap:10px}}
+</style>
+<main>
+  <header><div><small>FlClash　/　多订阅分流</small><h1>这次访问会走哪里？</h1></div><span class="stamp">OFFLINE · 1.2</span></header>
+  <p>切换业务和来源状态，查看默认路径及手动选择的影响。所有状态均为模拟值。</p>
+  <div class="grid">
+    <section>
+      <div class="row"><strong>模拟条件</strong><button id="reset">恢复默认</button></div>
+      <label for="site">访问目标</label>
+      <select id="site">
+        <option value="ai">Google Scholar · 搜索</option><option value="ai">AI 与 Google</option>
+        <option value="bulk">YouTube · 视频</option><option value="bulk">dl.google.com · 下载</option>
+        <option value="bulk">GitHub / Hugging Face / Docker</option>
+        <option value="academic">学术访问 · 期刊</option><option value="other">漏网之鱼 · 未命中</option>
+        <option value="local">本地网络</option><option value="reject">已列入规则的广告</option>
+      </select>
+      <label for="gw">gw · 首选美国出口</label>
+      <select id="gw"><option value="us">有可用美国节点</option><option value="other">只有非美国节点</option><option value="down">美国节点探测失败</option><option value="empty">无节点</option></select>
+      <label for="nano">nano · 首选大流量出口</label>
+      <select id="nano"><option value="us">有可用美国节点</option><option value="other">只有非美国节点</option><option value="down">美国节点探测失败</option><option value="empty">无节点</option></select>
+      <label for="choice">业务组选择</label><select id="choice"></select>
+    </section>
+    <article aria-live="polite">
+      <small>命中规则与策略组</small><ol id="route"></ol><div id="exit"></div><p id="detail"></p>
+    </article>
+  </div>
+  <aside>
+    <h2>三条选择原则</h2>
+    <dl>
+      <div><dt>Ai+ · 只选美国</dt><dd>自动回退按 gw、nano 顺序找健康节点。也可固定来源或手选合格节点。测速备用跨来源比较，容差 50 ms。</dd></div>
+      <div><dt>大流量 · 默认 nano</dt><dd>不限地区。即使 nano 为空也不会自动使用 gw。手选 gw 会消耗其额度，手选 DIRECT 会直连。</dd></div>
+      <div><dt>未命中 · 默认直连</dt><dd>漏网之鱼可改选大流量或 Ai+。学术访问可改选 Ai+。多源下 Scholar 直接归入 Ai+。</dd></div>
+    </dl>
+  </aside>
+  <footer>仅演示多源规则。美国按名称匹配，实际地理位置未知。探测失败与空池不同，前者仍可能尝试首项。此页不读取配置、不请求网络，也不会修改客户端。</footer>
+</main>
+<script>
+const get = id => document.getElementById(id);
+const choices = {
+  ai: ["Ai稳定选择 · 自动回退","美国·gw","美国·nano","Ai测速备用"],
+  bulk: ["大流量-nano","大流量-gw","DIRECT"],
+  academic: ["DIRECT","Ai+"], other: ["DIRECT","大流量","Ai+"],
+  local: ["DIRECT"], reject: ["REJECT"]
+};
+function resolve(site, choice, gw, nano) {
+  const path = [];
+  const finish = (exit, detail, warn=false) => ({path, exit, detail, warn});
+  if (site === "reject") return finish("REJECT","拦截规则优先。", true);
+  if (site === "local") return finish("DIRECT","本地直连规则在兜底之前。");
+  if (site === "academic") path.push("学术访问");
+  if (site === "other") path.push("漏网之鱼");
+  if (site === "bulk" || choice === "大流量") {
+    path.push("大流量");
+    if (choice === "DIRECT") return finish("DIRECT","手动选择直连。");
+    const key = choice === "大流量-gw" ? "gw" : "nano";
+    path.push("大流量-" + key);
+    if ((key === "gw" ? gw : nano) === "empty") return finish("REJECT","选定来源为空。不会自动切换来源。", true);
+    return finish(key + " · 全地区测速", "使用独立的 204 探针。美国探针状态不决定此出口。" + (key === "gw" ? " 此为手动选择，会消耗 gw 额度。" : ""));
+  }
+  if (choice === "DIRECT") return finish("DIRECT","使用本地网络。");
+  path.push("Ai+");
+  const pool = {gw, nano};
+  if (choice === "Ai测速备用") path.push(choice);
+  else {
+    path.push("Ai稳定选择");
+    if (choice.startsWith("美国·")) {
+      path.push(choice);
+      for (const key of Object.keys(pool)) if (!choice.endsWith(key)) delete pool[key];
+    } else path.push("美国自动回退");
+  }
+  const healthy = Object.keys(pool).filter(key => pool[key] === "us");
+  if (healthy.length) {
+    if (choice === "Ai测速备用" && healthy.length > 1) return finish("按实测延迟选择","跨来源比较美国节点，演示不虚构延迟。");
+    return finish(healthy[0] + " · 美国节点","仅从命中美国白名单且通过探测的候选中选择。");
+  }
+  if (Object.values(pool).includes("down")) return finish("无健康候选","仍可能尝试第一项，不保证立即拒绝。",true);
+  return finish("REJECT","过滤后美国池为空，不回退到直连或其他地区。",true);
+}
+function render() {
+  const outcome = resolve(get("site").value, get("choice").value, get("gw").value, get("nano").value);
+  const steps = [get("site").selectedOptions[0].text, ...outcome.path];
+  get("route").replaceChildren(...steps.map(step => {
+    const item = document.createElement("li");
+    item.textContent = step;
+    return item;
+  }));
+  get("exit").textContent = outcome.exit;
+  get("exit").className = outcome.warn ? "warn" : "";
+  get("detail").textContent = outcome.detail;
+}
+function loadChoices() {
+  get("choice").replaceChildren(...choices[get("site").value].map(name => new Option(name,name)));
+  render();
+}
+get("site").onchange = loadChoices;
+for (const id of ["gw","nano","choice"]) get(id).onchange = render;
+get("reset").onclick = () => {
+  for (const id of ["site","gw","nano"]) get(id).selectedIndex = 0;
+  loadChoices();
+};
+loadChoices();
+</script>
+</html>

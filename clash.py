@@ -1,5 +1,6 @@
 import argparse
 import copy
+import ipaddress
 import json
 import os
 import re
@@ -13,6 +14,7 @@ import yaml
 BASE_DIR = Path(__file__).resolve().parent
 RULES_DIR = BASE_DIR / "rules"
 RULES_INDEX = RULES_DIR / "index.yml"
+MULTI_RULES_PATH = RULES_DIR / "multisub.yaml"
 TEMPLATE_PATH = BASE_DIR / "templates" / "override.js.tpl"
 DEFAULT_SCRIPT_OUTPUT = BASE_DIR / "dist" / "override.js"
 DEFAULT_SERVER_POLICY_OUTPUT = BASE_DIR / "dist" / "server-policy.yaml"
@@ -855,7 +857,71 @@ def write_text_atomic(output_path, text):
             temp_path.unlink()
 
 
-def render_override_script(rule_sets, template_path=TEMPLATE_PATH):
+def expand_multi_rules(rule_sets, delta):
+    fields = {"exceptions", "bulk", "private", "final"}
+    if not isinstance(delta, dict) or set(delta) != fields or delta["final"] != "MATCH,漏网之鱼":
+        raise ConfigError("invalid multisub fields or final route")
+    for field in ("exceptions", "bulk", "private"):
+        entries = delta[field]
+        if not isinstance(entries, list) or not entries:
+            raise ConfigError(f"invalid multisub list: {field}")
+        for entry in entries:
+            kind, value, _ = _parse_payload_rule(entry, field)
+            if field == "private" and kind in ("IP-CIDR", "IP-CIDR6"):
+                try:
+                    network = ipaddress.ip_network(value)
+                except ValueError as error:
+                    raise ConfigError(f"invalid {field} network") from error
+                if (not network.is_private or (network.version == 6) != (kind == "IP-CIDR6")
+                        or entry.split(",")[2:] != ["no-resolve"]):
+                    raise ConfigError("invalid private CIDR or missing no-resolve")
+            elif kind not in ("DOMAIN", "DOMAIN-SUFFIX") or len(entry.split(",")) != 2:
+                raise ConfigError(f"invalid multisub condition in {field}")
+        if len(entries) != len(set(entries)):
+            raise ConfigError(f"duplicate multisub condition in {field}")
+
+    bulk = set(delta["bulk"])
+    result = []
+    conditions = []
+
+    def append(condition, target):
+        parsed = _parse_payload_rule(condition, "multisub")
+        for earlier in conditions:
+            if earlier[:2] == parsed[:2] or _rule_shadows(earlier, parsed):
+                raise ConfigError(f"multisub shadow: {earlier[2]} covers {condition}")
+        conditions.append(parsed)
+        parts = condition.split(",")
+        parts.insert(2, target)
+        result.append(",".join(parts))
+
+    inserted = False
+    for group in rule_sets:
+        if ARTIFACT_CLIENT not in group["artifacts"]:
+            continue
+        for condition in group["payload"]:
+            target = group["target"]
+            if condition in bulk:
+                if group["name"] != "Custom-Dev" or target != AI_GROUP:
+                    raise ConfigError("bulk override must reference an AI development rule")
+                bulk.remove(condition)
+                target = "大流量"
+            elif target == SCHOLAR_GROUP:
+                target = AI_GROUP
+            if target not in {"REJECT", "DIRECT", AI_GROUP, ACADEMIC_GROUP, "大流量"}:
+                raise ConfigError("unsupported multisub policy target")
+            append(condition, target)
+        if group["name"] == "Custom-Priority":
+            for condition in delta["exceptions"]:
+                append(condition, "大流量")
+            inserted = True
+    if bulk or not inserted:
+        raise ConfigError("missing bulk rule or Custom-Priority insertion point")
+    for condition in delta["private"]:
+        append(condition, "DIRECT")
+    return result + [delta["final"]]
+
+
+def render_override_script(rule_sets, template_path=TEMPLATE_PATH, multi_rules=None):
     template_path = Path(template_path)
     if not template_path.is_file():
         raise ConfigError(f"extension template not found: {template_path}")
@@ -867,6 +933,12 @@ def render_override_script(rule_sets, template_path=TEMPLATE_PATH):
         _expand_custom_rules(rule_sets, ARTIFACT_CLIENT), ensure_ascii=False, indent=2
     )
     script = template.replace(marker, rules_json)
+    if multi_rules is None:
+        multi_rules = expand_multi_rules(rule_sets, load_yaml(MULTI_RULES_PATH))
+    multi_marker = "__MULTI_RULES_JSON__"
+    if script.count(multi_marker) != 1:
+        raise ConfigError("extension template must contain one multisub marker")
+    script = script.replace(multi_marker, json.dumps(multi_rules, ensure_ascii=False, indent=2))
     if marker in script or "function main(config)" not in script:
         raise ConfigError("generated extension script is incomplete")
     return script.rstrip() + "\n"
@@ -974,11 +1046,12 @@ def main(argv=None):
     try:
         rule_sets = load_rule_sets()
         rule_count = sum(len(rule_set["payload"]) for rule_set in rule_sets)
+        multi_rules = expand_multi_rules(rule_sets, load_yaml(MULTI_RULES_PATH))
         if args.check_rules:
-            print(f"Rule validation passed: {len(rule_sets)} sets, {rule_count} rules")
+            print(f"Rule validation passed: {rule_count} single, {len(multi_rules)} multi")
             return 0
 
-        script = render_override_script(rule_sets)
+        script = render_override_script(rule_sets, multi_rules=multi_rules)
         server_policy = render_server_policy(rule_sets)
         if args.check:
             if not DEFAULT_SCRIPT_OUTPUT.is_file():

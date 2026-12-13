@@ -5,6 +5,7 @@
 
 const SCRIPT_VERSION = "1.1.1";
 const CUSTOM_RULES = __CUSTOM_RULES_JSON__;
+const MULTI_RULES = __MULTI_RULES_JSON__;
 const AI_GROUP = "Ai+";
 const AI_STABLE_GROUP = "Ai稳定选择";
 const AI_AUTO_GROUP = "Ai测速备用";

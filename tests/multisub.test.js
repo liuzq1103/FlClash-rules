@@ -265,7 +265,7 @@ function assertGraphInvariants(result) {
   // Every rule target must exist, and MATCH must appear once at the very end.
   assert.ok(Array.isArray(result.rules) && result.rules.length > 0, "rules must be non-empty");
   const matchRules = result.rules.filter((rule) => rule.startsWith("MATCH,"));
-  assert.deepEqual(matchRules, ["MATCH,漏网之鱼"]);
+  assert.deepEqual(plain(matchRules), ["MATCH,漏网之鱼"]);
   assert.equal(result.rules.at(-1), "MATCH,漏网之鱼");
 
   for (const rule of result.rules) {
@@ -545,26 +545,26 @@ test("multi-source Ai+ transitive closure strictly excludes DIRECT, COMPATIBLE, 
       const usRegex = compileMihomoRegex(group.filter);
       // Must accept prefixed US names.
       for (const good of [
-        "[gw] 🇺🇸 美国-01",
-        "[gw] US-01",
-        "[nano] 🇺🇸 美国龙虾卷 | DDNSv4",
-        "[nano] United States 03",
-        "[gw] America-LA-01",
-        "[nano] U.S.A 01",
-        "[gw] 美國-01",
-        "[gw] 🇺🇸 美国优化-香港专线",
+        "[gw] 🇺🇸 美国-合成-01",
+        "[gw] US-Synth-02",
+        "[nano] 🇺🇸 美国样本 | SynthTag",
+        "[nano] United States Synth-03",
+        "[gw] America-Synth-04",
+        "[nano] U.S.A Synth-05",
+        "[gw] 美國-合成-06",
+        "[gw] 🇺🇸 美国合成-含香港字样",
       ]) {
         assert.match(good, usRegex, `${name} filter must match ${good}`);
       }
       // Must reject non-US names AND must not be tricked by [us] / [usa] prefix.
       for (const bad of [
-        "[gw] 🇭🇰 香港-01",
-        "[nano] 🇸🇬 狮城肉骨茶 | IPv4",
-        "[nano] 🇯🇵 日本天妇罗 | DDNSv4",
-        "[gw] Russia-Moscow-01",
-        "[gw] Australia-Sydney-01",
-        "[us] 🇭🇰 香港-01",
-        "[usa] 🇯🇵 日本-01",
+        "[gw] 🇭🇰 香港-合成-01",
+        "[nano] 🇸🇬 狮城-合成 | SynthA",
+        "[nano] 🇯🇵 日本-合成 | SynthB",
+        "[gw] Russia-Synth-01",
+        "[gw] Australia-Synth-01",
+        "[us] 🇭🇰 香港-合成-01",
+        "[usa] 🇯🇵 日本-合成-01",
       ]) {
         assert.doesNotMatch(bad, usRegex, `${name} filter must reject ${bad}`);
       }
@@ -582,86 +582,92 @@ test("synthetic provider node filtering handles empty US pools, info lines, non-
   const result = main(multisubBase());
 
   const infoAndNonProxy = [
-    { name: "剩余流量: 876.18 GB", type: "ss" },
-    { name: "距离下次重置剩余：24 天", type: "ss" },
-    { name: "套餐到期：2027-10-08", type: "ss" },
-    { name: "Expire: 2027-08-18", type: "ss" },
-    { name: "Expire20270818", type: "ss" },
-    { name: "🇺🇳 官网 example.invalid", type: "ss" },
-    { name: "🇺🇸 Fake-Direct-US", type: "direct" },
-    { name: "🇺🇸 Fake-Reject-US", type: "reject" },
+    { name: "剩余流量: 12.34 GB", type: "ss" },
+    { name: "距离下次重置剩余：9 天", type: "ss" },
+    { name: "套餐到期：2099-12-31", type: "ss" },
+    { name: "Expire: 2099-12-31", type: "ss" },
+    { name: "Expire20991231", type: "ss" },
+    { name: "🇺🇳 官网 synth.invalid", type: "ss" },
+    { name: "🇺🇸 Synth-Direct-US", type: "direct" },
+    { name: "🇺🇸 Synth-Reject-US", type: "reject" },
   ];
 
   // Scenario 1: both gw and nano have US + non-US + info + non-proxy + marketing names.
   const fullPool = {
     gw: [
-      { name: "🇺🇸 美国-01", type: "vmess" },
-      { name: "🇺🇸 美国 永不过期 01", type: "vmess" },
-      { name: "🇭🇰 香港-01", type: "vmess" },
+      { name: "🇺🇸 美国-合成-01", type: "vmess" },
+      { name: "🇺🇸 美国 永不过期 合成-01", type: "vmess" },
+      { name: "🇭🇰 香港-合成-01", type: "vmess" },
       ...infoAndNonProxy,
     ],
     nano: [
-      { name: "🇺🇸 美国-01", type: "vless" }, // same raw name as gw -> prefix isolates!
-      { name: "🇯🇵 日本-01", type: "vless" },
+      { name: "🇺🇸 美国-合成-01", type: "vless" }, // same raw name as gw -> prefix isolates!
+      { name: "🇯🇵 日本-合成-01", type: "vless" },
       ...infoAndNonProxy,
     ],
   };
 
   assert.deepEqual(resolveGroupNodes(result, "美国·gw", fullPool), [
-    "[gw] 🇺🇸 美国-01",
-    "[gw] 🇺🇸 美国 永不过期 01",
+    "[gw] 🇺🇸 美国-合成-01",
+    "[gw] 🇺🇸 美国 永不过期 合成-01",
   ]);
   assert.deepEqual(resolveGroupNodes(result, "美国·nano", fullPool), [
-    "[nano] 🇺🇸 美国-01",
+    "[nano] 🇺🇸 美国-合成-01",
   ]);
   assert.deepEqual(resolveGroupNodes(result, "美国自动回退", fullPool), [
-    "[gw] 🇺🇸 美国-01",
-    "[gw] 🇺🇸 美国 永不过期 01",
-    "[nano] 🇺🇸 美国-01",
+    "[gw] 🇺🇸 美国-合成-01",
+    "[gw] 🇺🇸 美国 永不过期 合成-01",
+    "[nano] 🇺🇸 美国-合成-01",
   ]);
   assert.deepEqual(resolveGroupNodes(result, "Ai稳定选择", fullPool), [
     "美国自动回退",
     "美国·gw",
     "美国·nano",
-    "[gw] 🇺🇸 美国-01",
-    "[gw] 🇺🇸 美国 永不过期 01",
-    "[nano] 🇺🇸 美国-01",
+    "[gw] 🇺🇸 美国-合成-01",
+    "[gw] 🇺🇸 美国 永不过期 合成-01",
+    "[nano] 🇺🇸 美国-合成-01",
   ]);
   assert.deepEqual(resolveGroupNodes(result, "大流量-nano", fullPool), [
-    "[nano] 🇺🇸 美国-01",
-    "[nano] 🇯🇵 日本-01",
+    "[nano] 🇺🇸 美国-合成-01",
+    "[nano] 🇯🇵 日本-合成-01",
   ]);
   assert.deepEqual(resolveGroupNodes(result, "大流量-gw", fullPool), [
-    "[gw] 🇺🇸 美国-01",
-    "[gw] 🇺🇸 美国 永不过期 01",
-    "[gw] 🇭🇰 香港-01",
+    "[gw] 🇺🇸 美国-合成-01",
+    "[gw] 🇺🇸 美国 永不过期 合成-01",
+    "[gw] 🇭🇰 香港-合成-01",
   ]);
 
   // Scenario 2: gw has NO US nodes; nano has US nodes -> 美国·gw rejects, 美国自动回退 uses nano.
   const gwNoUs = {
-    gw: [{ name: "🇭🇰 香港-01", type: "vmess" }, ...infoAndNonProxy],
-    nano: [{ name: "🇺🇸 美国-01", type: "vless" }, { name: "🇯🇵 日本-01", type: "vless" }],
+    gw: [{ name: "🇭🇰 香港-合成-01", type: "vmess" }, ...infoAndNonProxy],
+    nano: [
+      { name: "🇺🇸 美国-合成-01", type: "vless" },
+      { name: "🇯🇵 日本-合成-01", type: "vless" },
+    ],
   };
   assert.deepEqual(resolveGroupNodes(result, "美国·gw", gwNoUs), ["REJECT"]);
-  assert.deepEqual(resolveGroupNodes(result, "美国自动回退", gwNoUs), ["[nano] 🇺🇸 美国-01"]);
-  assert.deepEqual(resolveGroupNodes(result, "大流量-gw", gwNoUs), ["[gw] 🇭🇰 香港-01"]);
+  assert.deepEqual(resolveGroupNodes(result, "美国自动回退", gwNoUs), ["[nano] 🇺🇸 美国-合成-01"]);
+  assert.deepEqual(resolveGroupNodes(result, "大流量-gw", gwNoUs), ["[gw] 🇭🇰 香港-合成-01"]);
 
   // Scenario 3: nano has ONLY non-US nodes; gw has US nodes -> 美国·nano rejects, 大流量-nano works.
   const nanoOnlyNonUs = {
-    gw: [{ name: "🇺🇸 美国-01", type: "vmess" }],
-    nano: [{ name: "🇯🇵 日本-01", type: "vless" }, { name: "🇸🇬 新加坡-01", type: "vless" }],
+    gw: [{ name: "🇺🇸 美国-合成-01", type: "vmess" }],
+    nano: [
+      { name: "🇯🇵 日本-合成-01", type: "vless" },
+      { name: "🇸🇬 新加坡-合成-01", type: "vless" },
+    ],
   };
   assert.deepEqual(resolveGroupNodes(result, "美国·nano", nanoOnlyNonUs), ["REJECT"]);
-  assert.deepEqual(resolveGroupNodes(result, "美国自动回退", nanoOnlyNonUs), ["[gw] 🇺🇸 美国-01"]);
+  assert.deepEqual(resolveGroupNodes(result, "美国自动回退", nanoOnlyNonUs), ["[gw] 🇺🇸 美国-合成-01"]);
   assert.deepEqual(resolveGroupNodes(result, "大流量-nano", nanoOnlyNonUs), [
-    "[nano] 🇯🇵 日本-01",
-    "[nano] 🇸🇬 新加坡-01",
+    "[nano] 🇯🇵 日本-合成-01",
+    "[nano] 🇸🇬 新加坡-合成-01",
   ]);
 
   // Scenario 4: BOTH gw and nano have NO US nodes -> every US dynamic group fails closed to REJECT (never DIRECT/COMPATIBLE).
   const bothNoUs = {
-    gw: [{ name: "🇭🇰 香港-01", type: "vmess" }, ...infoAndNonProxy],
-    nano: [{ name: "🇯🇵 日本-01", type: "vless" }, ...infoAndNonProxy],
+    gw: [{ name: "🇭🇰 香港-合成-01", type: "vmess" }, ...infoAndNonProxy],
+    nano: [{ name: "🇯🇵 日本-合成-01", type: "vless" }, ...infoAndNonProxy],
   };
   for (const name of ["美国·gw", "美国·nano", "美国自动回退", "Ai测速备用"]) {
     assert.deepEqual(resolveGroupNodes(result, name, bothNoUs), ["REJECT"], name);
@@ -894,15 +900,15 @@ test("multi-source and single-source re-entry are strictly idempotent without pr
   // Single-source airport without Ai+: strict idempotency preserves fixed auto-create warning only.
   const singleNoAi = {
     proxies: [
-      { name: "🇺🇸 美国-01", type: "vless", server: "us.example.test", port: 443 },
-      { name: "🇯🇵 日本-01", type: "vless", server: "jp.example.test", port: 443 },
+      { name: "🇺🇸 美国-合成-01", type: "vless", server: "us.example.test", port: 443 },
+      { name: "🇯🇵 日本-合成-01", type: "vless", server: "jp.example.test", port: 443 },
     ],
     "proxy-groups": [
-      { name: "自动选择", type: "url-test", proxies: ["🇺🇸 美国-01", "🇯🇵 日本-01"] },
+      { name: "自动选择", type: "url-test", proxies: ["🇺🇸 美国-合成-01", "🇯🇵 日本-合成-01"] },
       { name: "漏网之鱼", type: "select", proxies: ["自动选择", "DIRECT"] },
     ],
     "rule-providers": {},
-    rules: ["DOMAIN-SUFFIX,bilibili.com,DIRECT", "MATCH,漏网之鱼"],
+    rules: ["DOMAIN-SUFFIX,synth-keep.example.test,DIRECT", "MATCH,漏网之鱼"],
   };
   const singleOnce = main(singleNoAi);
   const singleTwice = main(singleOnce);

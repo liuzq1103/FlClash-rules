@@ -503,12 +503,162 @@ function validateResult(config, mode, retainedRules) {
   }
 }
 
+const MULTI_KEY = "x-flclash-multisub";
+const SOURCES = ["gw", "nano"];
+const US_FILTER = coreFilter("^\\[(?:gw|nano)\\](?= ).*" + AI_INCLUDE_SOURCE);
+const EXCLUDED_TYPES = [...NON_PROXY_TYPES].join("|");
+
+function requireMulti(condition) {
+  if (!condition) throw new Error("invalid multi-provider configuration");
+}
+
+function isMapping(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function configureSources(providers) {
+  requireMulti(isMapping(providers) && Object.keys(providers).length === SOURCES.length);
+  const paths = new Set();
+  const addresses = new Set();
+  for (const key of SOURCES) {
+    const entry = providers[key];
+    requireMulti(isMapping(entry) && entry.type === providers.gw.type);
+    const prefix = `[${key}] `;
+    if (entry.override !== undefined) {
+      requireMulti(isMapping(entry.override) && Object.keys(entry.override).every(
+        (field) => field === "additional-prefix" && entry.override[field] === prefix,
+      ));
+    }
+    requireMulti(!("payload" in entry) && !("override-expr" in entry));
+    if (entry.type === "http") {
+      requireMulti(typeof entry.url === "string");
+      const address = /^https:\/\/([a-z0-9.-]+)(?::([0-9]{1,5}))?([/?][^\s<>\\#]*)?(?:#[^\s]*)?$/i.exec(entry.url);
+      requireMulti(address && address[1].includes(".") &&
+        !/(?:^|\.)invalid\.?$/i.test(address[1]) &&
+        address[1].split(".").every((label) => /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i.test(label)));
+      const port = Number(address[2] || 443);
+      requireMulti(port > 0 && port <= 65535);
+      addresses.add(`${address[1].toLowerCase()}:${port}${address[3] || "/"}`);
+      entry.proxy = "DIRECT";
+      if (entry.path === undefined) entry.path = `./providers/${key}.yaml`;
+    } else {
+      requireMulti(entry.type === "file" && !("url" in entry));
+    }
+    requireMulti(typeof entry.path === "string" &&
+      /^(?:\.\/)?(?:[a-z0-9_-]+\/)*[a-z0-9_-]+\.ya?ml$/i.test(entry.path));
+    paths.add(entry.path.replace(/^\.\//, "").toLowerCase());
+    entry.override = { "additional-prefix": prefix };
+    entry["exclude-filter"] = coreFilter(AI_EXCLUDE_SOURCE);
+    entry["exclude-type"] = EXCLUDED_TYPES;
+    entry["health-check"] = {
+      enable: true, url: AI_PROBE_URL_BACKUP, interval: 300, timeout: 5000,
+      lazy: false, "expected-status": "204",
+    };
+  }
+  requireMulti(paths.size === SOURCES.length &&
+    (providers.gw.type === "file" || addresses.size === SOURCES.length));
+}
+
+function multiGroups() {
+  function select(name, ...proxies) {
+    return { name, type: "select", proxies };
+  }
+  function dynamic(name, use, american, type = "url-test") {
+    const group = {
+      name, type, use: [...use], "empty-fallback": "REJECT",
+      "exclude-filter": coreFilter(AI_EXCLUDE_SOURCE), "exclude-type": EXCLUDED_TYPES,
+    };
+    if (american) group.filter = US_FILTER;
+    if (type === "url-test") group.tolerance = 50;
+    if (type !== "select") Object.assign(group, {
+      url: american ? AI_PROBE_URL : AI_PROBE_URL_BACKUP,
+      "expected-status": american ? "200" : "204",
+      interval: 300, lazy: false, timeout: american ? 8000 : 5000,
+    });
+    return group;
+  }
+  return [
+    select(AI_GROUP, AI_STABLE_GROUP, AI_AUTO_GROUP),
+    select(ACADEMIC_GROUP, "DIRECT", AI_GROUP),
+    select("大流量", "大流量-nano", "大流量-gw", "DIRECT"),
+    select(FALLBACK_GROUP, "DIRECT", "大流量", AI_GROUP),
+    {
+      ...dynamic(AI_STABLE_GROUP, SOURCES, true, "select"),
+      proxies: ["美国自动回退", "美国·gw", "美国·nano"],
+    },
+    dynamic("美国自动回退", SOURCES, true, "fallback"),
+    dynamic(AI_AUTO_GROUP, SOURCES, true),
+    ...SOURCES.map((key) => dynamic(`美国·${key}`, [key], true)),
+    ...SOURCES.map((key) => dynamic(`大流量-${key}`, [key], false)),
+  ];
+}
+
+function validateMulti(config) {
+  const groups = config["proxy-groups"];
+  const graph = new Map(groups.map((group) => [group.name, group]));
+  requireMulti(graph.size === groups.length);
+  const active = new Set();
+  const done = new Set();
+  function visit(name, american) {
+    if (name === "DIRECT" || name === "REJECT") {
+      requireMulti(!american);
+      return;
+    }
+    const group = graph.get(name);
+    requireMulti(group && !active.has(name));
+    if (done.has(name)) return;
+    active.add(name);
+    requireMulti((group.proxies || []).length || (group.use || []).length);
+    if (group.use) {
+      requireMulti(group.use.every((key) => SOURCES.includes(key) && config["proxy-providers"][key]));
+      requireMulti(group["empty-fallback"] === "REJECT" &&
+        group["exclude-type"] === EXCLUDED_TYPES &&
+        group["exclude-filter"] === coreFilter(AI_EXCLUDE_SOURCE));
+      if (american) requireMulti(group.filter === US_FILTER);
+    }
+    for (const member of group.proxies || []) visit(member, american);
+    active.delete(name);
+    done.add(name);
+  }
+  visit(AI_GROUP, true);
+  for (const name of graph.keys()) visit(name, false);
+  requireMulti(config.rules[config.rules.length - 1] === "MATCH,漏网之鱼");
+  for (const rule of config.rules) visit(ruleTarget(rule), false);
+}
+
+function configureMulti(config) {
+  requireMulti(config[MULTI_KEY] === true);
+  requireMulti(config.proxies === undefined || (Array.isArray(config.proxies) && !config.proxies.length));
+  requireMulti(config["rule-providers"] === undefined ||
+    (isMapping(config["rule-providers"]) && !Object.keys(config["rule-providers"]).length));
+  const groups = multiGroups();
+  const incoming = config["proxy-groups"] === undefined ? [] : config["proxy-groups"];
+  const base = Array.isArray(incoming) && !incoming.length &&
+    Array.isArray(config.rules) && config.rules.length === 1 && config.rules[0] === "MATCH,REJECT";
+  const prior = config.__flclashRules;
+  requireMulti(base || (prior && prior.applied === true && prior.mode === "multi-provider" &&
+    JSON.stringify(config.rules) === JSON.stringify(MULTI_RULES) &&
+    JSON.stringify(incoming) === JSON.stringify(groups)));
+  configureSources(config["proxy-providers"]);
+  config.mode = "rule";
+  config["proxy-groups"] = groups;
+  config.rules = [...MULTI_RULES];
+  validateMulti(config);
+  config.__flclashRules = {
+    applied: true, version: "1.2.0", mode: "multi-provider", rules: config.rules.length, warnings: [],
+  };
+  return config;
+}
+
 function main(config) {
   const original = config;
   const warnings = [];
+  let multi = false;
   try {
     if (!config || typeof config !== "object") throw new Error("invalid subscription config");
+    multi = Object.prototype.hasOwnProperty.call(config, MULTI_KEY);
     const next = JSON.parse(JSON.stringify(config));
+    if (multi) return configureMulti(next);
     const prior = next.__flclashRules;
     delete next.__flclashRules;
     fixProviderPaths(next);
@@ -535,6 +685,10 @@ function main(config) {
     };
     return next;
   } catch (error) {
+    if (multi) return {
+      [MULTI_KEY]: true, mode: "rule", rules: ["MATCH,REJECT"],
+      __flclashRules: { applied: false, mode: "rejected", rules: 1, warnings: ["invalid multi-provider configuration"] },
+    };
     if (typeof console !== "undefined" && typeof console.error === "function") {
       const diagnostic = new Error("extension skipped at main");
       console.error(diagnostic.stack || diagnostic.message);

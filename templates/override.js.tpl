@@ -6,6 +6,7 @@
 const SCRIPT_VERSION = "1.1.1";
 const CUSTOM_RULES = __CUSTOM_RULES_JSON__;
 const MULTI_RULES = __MULTI_RULES_JSON__;
+const REJECT_WHEN_UNAVAILABLE = __REJECT_WHEN_UNAVAILABLE_JSON__;
 const AI_GROUP = "Ai+";
 const AI_STABLE_GROUP = "Ai稳定选择";
 const AI_AUTO_GROUP = "Ai测速备用";
@@ -210,6 +211,7 @@ function configureAiGroups(config, ai, source) {
       group.use = [...source.providers];
       group.filter = includeFilter;
       group["exclude-filter"] = excludeFilter;
+      group["empty-fallback"] = "REJECT";
     }
   }
   const scholar = {
@@ -272,14 +274,15 @@ function configureGroups(config, warnings) {
     mode = "provider";
     source = { providers };
   } else {
-    // No US-named node and no provider to resolve at runtime. Do not throw and
-    // do not create groups: rules whose target does not exist are skipped, so
-    // the direct/tailscale/ad-block parts still apply and the marker explains
-    // what was dropped.
-    warnings.push(
-      "no usable AI node source (no US-named node and no proxy-providers); " +
-      "AI, Scholar and Academic groups skipped",
-    );
+    warnings.push("no usable AI node source");
+    if (groupByName(config, AI_GROUP)) {
+      config["proxy-groups"] = config["proxy-groups"].map((group) =>
+        group && group.name === AI_GROUP
+          ? { name: AI_GROUP, type: "select", proxies: ["REJECT"] }
+          : group,
+      );
+      warnings.push("upstream rules targeting Ai+ also reject; other upstream groups unchanged");
+    }
     return "no-nodes";
   }
 
@@ -321,12 +324,7 @@ function ruleTarget(rule) {
   return parts[2];
 }
 
-// Prepend the custom rules, skipping any whose policy target this
-// subscription does not provide. A subscription from a different airport may
-// lack Ai+ or 学术访问 entirely; injecting such a rule would make mihomo
-// refuse the whole config, which is far worse than skipping that rule-set.
-// Returns the rules that were actually injected.
-function configureRules(config, warnings) {
+function configureRules(config, warnings, mode) {
   if (!Array.isArray(config.rules)) config.rules = [];
 
   const groupNames = new Set(
@@ -345,13 +343,25 @@ function configureRules(config, warnings) {
 
   const retained = [];
   const skipped = new Set();
+  const unavailable = mode === "no-nodes" || mode === "degraded";
+  let blockedRules = 0;
   for (const rule of CUSTOM_RULES) {
     const target = ruleTarget(rule);
+    if (unavailable && REJECT_WHEN_UNAVAILABLE.includes(target)) {
+      const parts = rule.split(",");
+      parts[2] = "REJECT";
+      retained.push(parts.join(","));
+      blockedRules++;
+      continue;
+    }
     if (target && !allowed(target)) {
       skipped.add(target);
       continue;
     }
     retained.push(rule);
+  }
+  if (blockedRules) {
+    warnings.push("custom AI and Scholar rules reject; unrelated upstream rules keep their targets");
   }
   for (const target of skipped) {
     warnings.push(
@@ -393,7 +403,7 @@ function configureRules(config, warnings) {
     ),
   );
   config.rules = [...retained, ...original];
-  return retained;
+  return { retained, blockedRules };
 }
 
 // Groups this run failed to produce are reported through warnings instead of
@@ -421,7 +431,8 @@ function validateResult(config, mode, retainedRules) {
       if (!stable.proxies.length || !auto.proxies.length) {
         throw new Error("AI stable/backup group is empty");
       }
-    } else if (!Array.isArray(stable.use) || !stable.use.length ||
+    } else if (stable["empty-fallback"] !== "REJECT" || auto["empty-fallback"] !== "REJECT" ||
+               !Array.isArray(stable.use) || !stable.use.length ||
                !Array.isArray(auto.use) || !auto.use.length) {
       throw new Error("AI stable/backup group does not resolve provider nodes");
     }
@@ -658,7 +669,7 @@ function main(config) {
     delete next.__flclashRules;
     fixProviderPaths(next);
     const mode = configureGroups(next, warnings);
-    const retained = configureRules(next, warnings);
+    const { retained, blockedRules } = configureRules(next, warnings, mode);
     validateResult(next, mode, retained);
     if ((mode === "inline" || mode === "provider") &&
         prior && prior.applied === true && prior.version === SCRIPT_VERSION &&
@@ -676,6 +687,7 @@ function main(config) {
       version: SCRIPT_VERSION,
       mode,
       rules: retained.length,
+      ...(blockedRules ? { blockedRules } : {}),
       warnings,
     };
     return next;

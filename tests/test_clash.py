@@ -574,6 +574,7 @@ class MergeTests(unittest.TestCase):
             self.assertEqual(group["use"], ["sub"])
             self.assertEqual(group["filter"], clash.AI_INCLUDE_FILTER)
             self.assertEqual(group["exclude-filter"], clash.AI_EXCLUDE_FILTER)
+            self.assertEqual(group["empty-fallback"], "REJECT")
             self.assertNotIn("proxies", group)
         self.assertEqual(auto["url"], clash.AI_PROBE_URL)
         self.assertEqual(

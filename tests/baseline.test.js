@@ -13,7 +13,7 @@ const load = (src) => vm.runInNewContext(src + "\n;({main, CUSTOM_RULES})");
 const current = load(fs.readFileSync(path.join(root, "dist/override.js"), "utf8"));
 const plain = (value) => JSON.parse(JSON.stringify(value));
 
-test("single subscription matches the pre-cleanup commit including first-run diagnostics", {
+test("single subscription differs from the pre-cleanup commit only as documented", {
   skip: baseline.status === 0 ? false : "local pre-cleanup tag unavailable",
 }, () => {
   const old = load(baseline.stdout);
@@ -27,7 +27,16 @@ test("single subscription matches the pre-cleanup commit including first-run dia
   ]) {
     const input = { "proxy-groups": [], rules: ["MATCH,DIRECT"], ...source };
     const result = plain(current.main(input));
-    assert.deepStrictEqual(result, plain(old.main(input)));
+    const expected = plain(old.main(input));
+    if (expected.__flclashRules.mode === "provider") {
+      for (const name of ["Ai稳定选择", "Ai测速备用"]) {
+        expected["proxy-groups"].find(group => group.name === name)["empty-fallback"] = "REJECT";
+      }
+    }
+    if (expected.__flclashRules.mode === "no-nodes") {
+      expected.__flclashRules.warnings[0] = "no usable AI node source";
+    }
+    assert.deepStrictEqual(result, expected);
     assert.deepStrictEqual(plain(current.main(result)), result);
   }
 });

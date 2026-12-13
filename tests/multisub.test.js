@@ -5,9 +5,6 @@ const test = require("node:test");
 const vm = require("node:vm");
 
 // Offline Node tests for the multi-subscription design (DESIGN.md).
-// Single-source hardening (single-source provider empty-fallback: REJECT and
-// single-source no-nodes upstream Ai+ protection) is intentionally NOT asserted
-// here yet; per DESIGN.md §1 it waits for tri-party sign-off before enabling.
 
 const scriptPath = path.join(__dirname, "..", "dist", "override.js");
 
@@ -944,6 +941,10 @@ test("unmarked subscription with gw and nano providers stays on single-subscript
   assert.deepEqual(errors, []);
   assert.equal(result.__flclashRules.applied, true);
   assert.equal(result.__flclashRules.mode, "provider");
+  for (const name of ["Ai稳定选择", "Ai测速备用"]) {
+    assert.equal(byName(result, name)["empty-fallback"], "REJECT");
+  }
+  assert.deepEqual(plain(main(result)), plain(result));
   assert.ok(byName(result, "自动选择"), "upstream group must be preserved");
   assert.ok(byName(result, "学术搜索"), "single-source must keep 学术搜索");
   assert.equal(byName(result, "大流量"), undefined, "single-source must not create 大流量");

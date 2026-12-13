@@ -228,6 +228,11 @@ def load_rule_sets(index_path=RULES_INDEX):
     definitions = index.get("rule-sets")
     if not isinstance(definitions, list) or not definitions:
         raise ConfigError(f"{index_path}: rule-sets must be a non-empty list")
+    protected = index.get("reject-when-unavailable", [])
+    if not isinstance(protected, list) or any(
+        target not in (AI_GROUP, SCHOLAR_GROUP) for target in protected
+    ) or len(set(protected)) != len(protected):
+        raise ConfigError(f"{index_path}: invalid reject-when-unavailable targets")
 
     names = set()
     files = set()
@@ -304,6 +309,7 @@ def load_rule_sets(index_path=RULES_INDEX):
                 "name": name,
                 "file": file_name,
                 "target": target,
+                "reject-when-unavailable": target in protected,
                 "server-target": targets[ARTIFACT_SERVER],
                 "artifacts": artifacts,
                 "payload": normalized_payload,
@@ -359,8 +365,11 @@ def load_rule_sets(index_path=RULES_INDEX):
 
 
 def _group_by_name(config, name):
-    for group in config.get("proxy-groups", []):
-        if group.get("name") == name:
+    groups = config.get("proxy-groups")
+    if not isinstance(groups, list):
+        return None
+    for group in groups:
+        if isinstance(group, dict) and group.get("name") == name:
             return group
     return None
 
@@ -447,9 +456,7 @@ def configure_ai_groups(config):
     cannot be enumerated at build time, so the same three-group shape is built
     with use+filter and the core fills in the nodes at runtime. Both modes
     produce an identical group structure, so a new airport only changes which
-    node source is used, not how the policy looks. "no-nodes" means the source
-    has no usable node at all: nothing is built, and rule injection drops the
-    rule-sets whose target would then not exist.
+    node source is used. In "no-nodes" mode an existing Ai+ can only reject.
     """
     groups = config.get("proxy-groups")
     if not isinstance(groups, list):
@@ -460,6 +467,9 @@ def configure_ai_groups(config):
     nodes = _eligible_ai_nodes(config)
     providers = _provider_names(config)
     if not nodes and not providers:
+        for position, group in enumerate(groups):
+            if isinstance(group, dict) and group.get("name") == AI_GROUP:
+                groups[position] = {"name": AI_GROUP, "type": "select", "proxies": ["REJECT"]}
         return "no-nodes"
 
     mode = "inline" if nodes else "provider"
@@ -500,6 +510,8 @@ def configure_ai_groups(config):
     else:
         ai_stable.update(_provider_filter_fields(AI_INCLUDE_FILTER, providers))
         ai_auto.update(_provider_filter_fields(AI_INCLUDE_FILTER, providers))
+        for group in (ai_stable, ai_auto):
+            group["empty-fallback"] = "REJECT"
     scholar = {
         "name": SCHOLAR_GROUP,
         "type": "select",
@@ -602,7 +614,7 @@ def fix_provider_paths(config):
             apple["path"] = "./providers/rule/Apple.yaml"
 
 
-def _expand_custom_rules(rule_sets, artifact=ARTIFACT_CLIENT):
+def _expand_custom_rules(rule_sets, artifact=ARTIFACT_CLIENT, *, unavailable=False):
     """Expand rule-set payloads into plain rules for one artifact.
 
     Only rule-sets listed in the artifact's `artifacts` are included, and each
@@ -613,6 +625,8 @@ def _expand_custom_rules(rule_sets, artifact=ARTIFACT_CLIENT):
         if artifact not in rule_set["artifacts"]:
             continue
         target = rule_set.get("server-target") if artifact == ARTIFACT_SERVER else rule_set["target"]
+        if unavailable and artifact == ARTIFACT_CLIENT and rule_set.get("reject-when-unavailable"):
+            target = "REJECT"
         for payload_rule in rule_set["payload"]:
             parts = [part.strip() for part in payload_rule.split(",")]
             if parts[-1] == "no-resolve":
@@ -639,18 +653,18 @@ def available_policy_targets(config):
     """Every target a rule may legally point at in this configuration."""
     group_names = {
         group.get("name")
-        for group in config.get("proxy-groups", [])
+        for group in (config.get("proxy-groups") or [])
         if isinstance(group, dict) and group.get("name")
     }
     proxy_names = {
         proxy.get("name")
-        for proxy in config.get("proxies", [])
+        for proxy in (config.get("proxies") or [])
         if isinstance(proxy, dict) and proxy.get("name")
     }
     return group_names | proxy_names | BUILTIN_TARGETS
 
 
-def merge_custom_rules(config, rule_sets, artifact=ARTIFACT_CLIENT):
+def merge_custom_rules(config, rule_sets, artifact=ARTIFACT_CLIENT, *, unavailable=False):
     """Prepend the custom rules, skipping any whose target does not exist.
 
     A subscription from a different airport may not define our groups at all.
@@ -671,7 +685,7 @@ def merge_custom_rules(config, rule_sets, artifact=ARTIFACT_CLIENT):
         raise ConfigError("source config must contain a rules list")
 
     allowed = available_policy_targets(config)
-    all_custom_rules = _expand_custom_rules(rule_sets, artifact)
+    all_custom_rules = _expand_custom_rules(rule_sets, artifact, unavailable=unavailable)
     custom_rules = []
     for rule in all_custom_rules:
         target = _rule_target(rule)
@@ -701,7 +715,7 @@ def apply_customizations(source_config, rule_sets):
     config = copy.deepcopy(source_config)
     fix_provider_paths(config)
     mode = configure_ai_groups(config)
-    retained = merge_custom_rules(config, rule_sets, ARTIFACT_CLIENT)
+    retained = merge_custom_rules(config, rule_sets, unavailable=mode in {"no-nodes", "degraded"})
     validate_config(config, retained, mode)
     return config
 
@@ -736,7 +750,7 @@ def validate_config(config, retained_rules, mode="inline"):
         # Mirrors the runtime script: without proxy-groups only DIRECT/REJECT
         # rule-sets survive, and group validation is skipped.
         mode = "degraded"
-    elif not isinstance(proxies, list) and not isinstance(proxy_providers, dict):
+    elif mode != "no-nodes" and not isinstance(proxies, list) and not isinstance(proxy_providers, dict):
         raise ConfigError("configuration requires a proxies list or proxy-providers mapping")
     rule_providers = rule_providers if isinstance(rule_providers, dict) else {}
 
@@ -790,8 +804,8 @@ def validate_config(config, retained_rules, mode="inline"):
     academic = _group_by_name(config, ACADEMIC_GROUP)
     fallback = _group_by_name(config, FALLBACK_GROUP)
     if mode in {"no-nodes", "degraded"}:
-        # Nothing was configured; only the "no dangling target" invariant and
-        # the rule order matter here.
+        if ai_group and ai_group != {"name": AI_GROUP, "type": "select", "proxies": ["REJECT"]}:
+            raise ConfigError("unavailable AI group must reject")
         if not retained_rules:
             raise ConfigError("no custom rules could be injected")
         return
@@ -800,6 +814,8 @@ def validate_config(config, retained_rules, mode="inline"):
             raise ConfigError(f"{AI_STABLE_GROUP} must resolve provider nodes with the US whitelist filter")
         if not ai_auto or not ai_auto.get("use") or ai_auto.get("filter") != AI_INCLUDE_FILTER:
             raise ConfigError(f"{AI_AUTO_GROUP} must resolve provider nodes with the US whitelist filter")
+        if any(group.get("empty-fallback") != "REJECT" for group in (ai_stable, ai_auto)):
+            raise ConfigError("empty AI provider groups must reject")
         if not ai_group or ai_group.get("proxies") != [AI_STABLE_GROUP, AI_AUTO_GROUP]:
             raise ConfigError(f"{AI_GROUP} must prefer stable selection and keep auto as backup")
         if not scholar or scholar.get("proxies") != [AI_STABLE_GROUP, AI_AUTO_GROUP]:
@@ -939,6 +955,14 @@ def render_override_script(rule_sets, template_path=TEMPLATE_PATH, multi_rules=N
     if script.count(multi_marker) != 1:
         raise ConfigError("extension template must contain one multisub marker")
     script = script.replace(multi_marker, json.dumps(multi_rules, ensure_ascii=False, indent=2))
+    protection_marker = "__REJECT_WHEN_UNAVAILABLE_JSON__"
+    if script.count(protection_marker) != 1:
+        raise ConfigError("extension template must contain one unavailable target marker")
+    protected = sorted({
+        group["target"] for group in rule_sets
+        if ARTIFACT_CLIENT in group["artifacts"] and group.get("reject-when-unavailable")
+    })
+    script = script.replace(protection_marker, json.dumps(protected, ensure_ascii=False))
     if marker in script or "function main(config)" not in script:
         raise ConfigError("generated extension script is incomplete")
     return script.rstrip() + "\n"

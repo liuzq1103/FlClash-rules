@@ -425,6 +425,8 @@ test("proxy-providers subscription resolves US nodes at runtime", () => {
   assert.deepEqual(plain(auto.use), ["sub"]);
   assert.equal(stable.filter, includeFilter);
   assert.equal(auto.filter, includeFilter);
+  assert.equal(stable["empty-fallback"], "REJECT");
+  assert.equal(auto["empty-fallback"], "REJECT");
   assert.ok(stable["exclude-filter"].includes("expire"));
   assert.equal(auto.url, "https://chatgpt.com/cdn-cgi/trace");
   assert.deepEqual(plain(byName(result, "Ai+").proxies), ["Ai稳定选择", "Ai测速备用"]);

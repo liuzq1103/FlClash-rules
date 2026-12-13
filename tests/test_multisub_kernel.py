@@ -44,19 +44,21 @@ class Probe(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def fixture():
+def fixture(single=False):
     source = """
       const vm = require('node:vm');
       const src = require('node:fs').readFileSync('dist/override.js','utf8');
       const main = vm.runInNewContext(src + '\\nmain');
+      const single = process.argv[1] === 'single';
       console.log(JSON.stringify(main({
-        'x-flclash-multisub': true,
+        ...(single ? {} : {'x-flclash-multisub': true}),
         'proxy-providers': {gw:{type:'file',path:'./gw.yaml'},nano:{type:'file',path:'./nano.yaml'}},
-        'proxy-groups': [], rules:['MATCH,REJECT']
+        'proxy-groups': [], rules:[single ? 'MATCH,DIRECT' : 'MATCH,REJECT']
       })));
     """
-    config = json.loads(subprocess.check_output(["node", "-e", source], cwd=ROOT))
-    if config["__flclashRules"]["mode"] != "multi-provider":
+    flavor = "single" if single else "multi"
+    config = json.loads(subprocess.check_output(["node", "-e", source, flavor], cwd=ROOT))
+    if config["__flclashRules"]["mode"] != ("provider" if single else "multi-provider"):
         raise AssertionError("fixture rejected")
     return config
 
@@ -106,7 +108,8 @@ class KernelTests(unittest.TestCase):
             self.controller = listener.getsockname()[1]
         self.config["external-controller"] = f"{LOOPBACK}:{self.controller}"
         self.config["log-level"] = "warning"
-        checks = [src["health-check"] for src in self.config["proxy-providers"].values()]
+        checks = [src["health-check"] for src in self.config["proxy-providers"].values()
+                  if "health-check" in src]
         checks.extend(group for group in self.config["proxy-groups"] if "url" in group)
         for check in checks:
             path = "bulk" if str(check["expected-status"]) == "204" else "ai"
@@ -143,6 +146,14 @@ class KernelTests(unittest.TestCase):
         self.expect("大流量-nano", "all", ["[nano] fixture JP"])
         self.expect("美国自动回退", "all", ["REJECT"])
         self.expect("Ai测速备用", "all", ["REJECT"])
+
+    def test_unmarked_provider_empty_us_pool_rejects_both_choices(self):
+        self.config = fixture(single=True)
+        self.start(set())
+        for name in ("Ai稳定选择", "Ai测速备用"):
+            self.expect(name, "all", ["REJECT"])
+            self.expect(name, "now", "REJECT")
+        self.expect("Ai+", "now", "Ai稳定选择")
 
     def test_first_source_empty_after_filter(self):
         self.start({"nano"})

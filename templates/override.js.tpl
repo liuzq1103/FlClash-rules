@@ -33,35 +33,20 @@ const AI_PROBE_URL_BACKUP = "https://www.gstatic.com/generate_204";
 // AI node selection is a positive whitelist: only US nodes enter the AI pool,
 // because OpenAI and Anthropic geo-block most other regions. To widen the
 // region set later (for example US + Japan), extend AI_INCLUDE_SOURCE — do
-// NOT revert to an exclusion-style filter. Both observed naming styles must
-// keep matching:
-//   🇺🇸 美国-BGP-05【优化】
-//   🇺🇸 Basic-美国-BGP-01|v202605
+// NOT revert to an exclusion-style filter.
 // The bounded us/usa tokens keep names like "Russia" or "Australia" from
 // matching accidentally, "america" covers English-only US naming such as
 // "America-Los Angeles", and u.s.a. covers the dotted spelling.
-const AI_INCLUDE_SOURCE = "(?:🇺🇸|美国|美國|america|united[ -]?states|u\\.s\\.a\\.?|(?:^|[^a-z])(?:us|usa)(?:[^a-z]|$))";
+const US_TOKEN = "(?:us|usa)(?:[^a-z]|$)";
+const AI_INCLUDE_SOURCE = `(?:🇺🇸|美国|美國|america|united[ -]?states|u\\.s\\.a\\.?|(?:^|[^a-z])${US_TOKEN})`;
 // AI_EXCLUDE only strips informational nodes injected by airports. Region
 // filtering is AI_INCLUDE's job; a US-named node stays even if its name also
-// contains region words such as 香港. Observed variants across airports:
-//   剩余流量: 876.18 GB
-//   距离下次重置剩余：24 天
-//   套餐到期：2027-10-08
-//   官网 xxx.invalid 群组 t.me/...
-//   【官网】xxx.invalid     (bracket right after 官网)
-//   Expire20270818         (no separator at all)
-//
-// 到期/过期/重置 match as whole phrases or when a year follows. A bare "到期"
-// would also hit marketing-style node names such as "香港 永不过期 01", which
-// are real nodes and must stay selectable. The core evaluates this filter with
-// Go RE2, so lookbehind/lookahead are not available.
+// contains region words such as 香港.
 const AI_EXCLUDE_SOURCE = "(?:🇺🇳|剩余流量|流量剩余|距离下次重置|重置剩余|到期时间|过期时间|套餐到期|套餐提示|订阅信息|(?:^|[\\s|_\\-【】()（）])(?:expire|traffic|sync|reset|官网|套餐|订阅|更新|客服|网址)(?:[\\s:：|_\\-\\d【】()（）]|$)|(?:到期|过期|重置)[:：\\s_|-]*\\d{4}|剩余[:：\\s_|-]*\\d)";
 
 const AI_INCLUDE = new RegExp(AI_INCLUDE_SOURCE, "i");
 const AI_EXCLUDE = new RegExp(AI_EXCLUDE_SOURCE, "i");
 
-// Mihomo (Go RE2) group filters have no /i flag; an inline (?i) group is
-// required for the runtime filter written onto provider-mode groups.
 const coreFilter = (source) => `(?i)${source}`;
 
 // Built-in non-proxy node types that must never join an AI group.
@@ -505,8 +490,12 @@ function validateResult(config, mode, retainedRules) {
 
 const MULTI_KEY = "x-flclash-multisub";
 const SOURCES = ["gw", "nano"];
-const US_FILTER = coreFilter("^\\[(?:gw|nano)\\](?= ).*" + AI_INCLUDE_SOURCE);
+const US_FILTER = coreFilter(`^\\[(?:gw|nano)\\] (?:${US_TOKEN}|.*${AI_INCLUDE_SOURCE})`);
 const EXCLUDED_TYPES = [...NON_PROXY_TYPES].join("|");
+const SOURCE_FIELDS = new Set([
+  "type", "path", "override", "exclude-filter", "exclude-type", "health-check",
+]);
+const HTTP_FIELDS = new Set([...SOURCE_FIELDS, "url", "interval", "proxy"]);
 
 function requireMulti(condition) {
   if (!condition) throw new Error("invalid multi-provider configuration");
@@ -523,26 +512,32 @@ function configureSources(providers) {
   for (const key of SOURCES) {
     const entry = providers[key];
     requireMulti(isMapping(entry) && entry.type === providers.gw.type);
+    const fields = entry.type === "http" ? HTTP_FIELDS : SOURCE_FIELDS;
+    requireMulti(Object.keys(entry).every((field) => fields.has(field)));
     const prefix = `[${key}] `;
     if (entry.override !== undefined) {
       requireMulti(isMapping(entry.override) && Object.keys(entry.override).every(
         (field) => field === "additional-prefix" && entry.override[field] === prefix,
       ));
     }
-    requireMulti(!("payload" in entry) && !("override-expr" in entry));
     if (entry.type === "http") {
       requireMulti(typeof entry.url === "string");
+      requireMulti(entry.interval === undefined ||
+        (Number.isSafeInteger(entry.interval) && entry.interval > 0));
       const address = /^https:\/\/([a-z0-9.-]+)(?::([0-9]{1,5}))?([/?][^\s<>\\#]*)?(?:#[^\s]*)?$/i.exec(entry.url);
       requireMulti(address && address[1].includes(".") &&
         !/(?:^|\.)invalid\.?$/i.test(address[1]) &&
         address[1].split(".").every((label) => /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i.test(label)));
       const port = Number(address[2] || 443);
       requireMulti(port > 0 && port <= 65535);
-      addresses.add(`${address[1].toLowerCase()}:${port}${address[3] || "/"}`);
+      const resource = address[3] || "/";
+      addresses.add(`${address[1].toLowerCase()}:${port}${resource.startsWith("?") ? "/" : ""}${resource}`);
       entry.proxy = "DIRECT";
-      if (entry.path === undefined) entry.path = `./providers/${key}.yaml`;
+      const cache = `./providers/${key}.yaml`;
+      requireMulti(entry.path === undefined || entry.path === cache);
+      entry.path = cache;
     } else {
-      requireMulti(entry.type === "file" && !("url" in entry));
+      requireMulti(entry.type === "file");
     }
     requireMulti(typeof entry.path === "string" &&
       /^(?:\.\/)?(?:[a-z0-9_-]+\/)*[a-z0-9_-]+\.ya?ml$/i.test(entry.path));

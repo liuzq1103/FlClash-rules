@@ -296,7 +296,7 @@ const MULTI_RULES = [
   "IP-CIDR6,fe80::/10,DIRECT,no-resolve",
   "MATCH,漏网之鱼"
 ];
-const REJECT_WHEN_UNAVAILABLE = [];
+const REJECT_WHEN_UNAVAILABLE = ["Ai+", "学术搜索"];
 const AI_GROUP = "Ai+";
 const AI_STABLE_GROUP = "Ai稳定选择";
 const AI_AUTO_GROUP = "Ai测速备用";

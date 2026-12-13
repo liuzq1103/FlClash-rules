@@ -1,3 +1,5 @@
+reject-when-unavailable: [Ai+, 学术搜索]
+
 rule-sets:
   # Priority is top-to-bottom. Keep REJECT before AI, and AI exceptions before
   # DIRECT. Scholar's exact DOMAIN rules deliberately precede ALL Ai+ rules:

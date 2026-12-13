@@ -33,10 +33,53 @@ test("single subscription differs from the pre-cleanup commit only as documented
         expected["proxy-groups"].find(group => group.name === name)["empty-fallback"] = "REJECT";
       }
     }
-    if (expected.__flclashRules.mode === "no-nodes") {
-      expected.__flclashRules.warnings[0] = "no usable AI node source";
+    const marker = expected.__flclashRules;
+    if (["no-nodes", "degraded"].includes(marker.mode)) {
+      const baselineRules = plain(old.CUSTOM_RULES);
+      const protectedRules = baselineRules.filter(rule => /,(Ai\+|学术搜索)$/.test(rule));
+      assert.equal(protectedRules.length, 44);
+      const retained = baselineRules.filter(rule => !rule.endsWith(",学术访问"));
+      assert.deepEqual(retained.filter(rule => !protectedRules.includes(rule)),
+        expected.rules.slice(0, marker.rules));
+      const expectedPrefix = retained.map(rule => rule.replace(/,(Ai\+|学术搜索)$/, ",REJECT"));
+      expected.rules = [...expectedPrefix, ...expected.rules.slice(marker.rules)];
+      marker.rules = expectedPrefix.length;
+      marker.blockedRules = protectedRules.length;
+      marker.warnings = [
+        marker.mode === "no-nodes" ? "no usable AI node source" : marker.warnings[0],
+        "custom AI and Scholar rules reject; unrelated upstream rules keep their targets",
+        "subscription has no 学术访问 policy target; custom rules for it were skipped",
+      ];
     }
     assert.deepStrictEqual(result, expected);
     assert.deepStrictEqual(plain(current.main(result)), result);
   }
+});
+
+test("upstream names cannot restore a direct AI exit or override protected rules", () => {
+  const upstream = ["学术搜索", "Google", "学术访问"].map(name =>
+    ({ name, type: "select", proxies: ["DIRECT"] }));
+  const input = {
+    "proxy-groups": [
+      { name: "Ai+", type: "url-test", use: ["fixture"], filter: ".*",
+        "include-all": true, "include-all-providers": true, "include-all-proxies": true,
+        "exclude-filter": "fixture", "default-selected": "DIRECT", "empty-fallback": "DIRECT",
+        proxies: ["DIRECT"] },
+      ...upstream,
+    ],
+    rules: ["DOMAIN-SUFFIX,openai.com,DIRECT", "DOMAIN,fixture.example.test,Ai+", "MATCH,Google"],
+  };
+  const result = plain(current.main(input));
+  assert.equal(result.__flclashRules.mode, "no-nodes");
+  assert.equal(result.__flclashRules.blockedRules, 44);
+  assert.deepEqual(result["proxy-groups"], [
+    { name: "Ai+", type: "select", proxies: ["REJECT"] }, ...upstream,
+  ]);
+  assert.deepEqual(result.rules, [
+    ...plain(current.CUSTOM_RULES).map(rule => rule.replace(/,(Ai\+|学术搜索)$/, ",REJECT")),
+    ...input.rules.slice(1),
+  ]);
+  assert.match(result.__flclashRules.warnings.join(" "), /upstream rules targeting Ai\+ also reject/);
+  assert.deepEqual(plain(current.main(result)), result);
+  assert.deepEqual(input["proxy-groups"][0].proxies, ["DIRECT"]);
 });

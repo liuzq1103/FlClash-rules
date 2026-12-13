@@ -31,6 +31,22 @@ class RuleRecordTest(unittest.TestCase):
         self.assertEqual([condition(rule) for rule in multi if condition(rule) in original],
                          list(original))
         log = (clash.BASE_DIR / "RULES-CHANGELOG.md").read_text(encoding="utf8")
+        multi_log, single_log = log.split("## 2026-12-13 单订阅无可用来源")
+        self.check_rows(multi_log, script, original, [rule for rule in multi if rule not in old])
+        protected = table(script, "REJECT_WHEN_UNAVAILABLE")
+        self.assertEqual(protected, ["Ai+", "学术搜索"])
+        self.assertIn("const REJECT_WHEN_UNAVAILABLE =", script.splitlines()[298])
+        self.assertIn("reject-when-unavailable:", clash.RULES_INDEX.read_text(encoding="utf8").splitlines()[0])
+        affected = [rule for rule in old if rule.split(",")[2] in protected]
+        self.assertEqual(len(affected), 44)
+        self.check_rows(single_log, script, original, affected, unavailable=True)
+        server = subprocess.check_output(
+            ["git", "show", "v1.1.1-pre-cleanup:dist/server-policy.yaml"], cwd=clash.BASE_DIR,
+        )
+        self.assertEqual(server.decode().splitlines(),
+                         clash.DEFAULT_SERVER_POLICY_OUTPUT.read_text(encoding="utf8").splitlines())
+
+    def check_rows(self, log, script, original, expected, unavailable=False):
         entries = [line for line in log.splitlines() if line.startswith("| ")][1:]
         changed = []
         for row in entries:
@@ -39,7 +55,11 @@ class RuleRecordTest(unittest.TestCase):
             ]
             rule = json.loads(script.splitlines()[int(position)-1].strip().rstrip(","))
             self.assertEqual(condition(rule), key)
-            self.assertEqual(rule.removesuffix(",no-resolve").rsplit(",", 1)[1], after)
+            if unavailable:
+                self.assertEqual(after, "REJECT")
+                self.assertEqual(rule, original[key])
+            else:
+                self.assertEqual(rule.removesuffix(",no-resolve").rsplit(",", 1)[1], after)
             previous = original.get(key, "")
             self.assertEqual(previous.rsplit(",", 1)[-1] if previous else "新增", before)
             self.assertTrue(reason)
@@ -49,4 +69,4 @@ class RuleRecordTest(unittest.TestCase):
                 content = (clash.BASE_DIR / filename).read_text(encoding="utf8")
                 self.assertIn(key, content.splitlines()[int(line)-1])
             changed.append(rule)
-        self.assertEqual(changed, [rule for rule in multi if rule not in old])
+        self.assertEqual(changed, expected)

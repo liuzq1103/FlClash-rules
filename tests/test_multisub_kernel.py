@@ -92,6 +92,21 @@ class KernelTests(unittest.TestCase):
         self.write("config.yaml", self.config)
         subprocess.run(self.command + ["-t"], check=True, cwd=self.home, timeout=15)
 
+    def test_unavailable_single_config_parses_with_and_without_ai_group(self):
+        source = """
+          const vm = require('node:vm');
+          const src = require('node:fs').readFileSync('dist/override.js','utf8');
+          const main = vm.runInNewContext(src + '\\nmain');
+          const direct = {name:'Ai+',type:'select',proxies:['DIRECT'], 'include-all':true};
+          const inputs = [{rules:['MATCH,DIRECT']}, {'proxy-groups':[direct], rules:['MATCH,Ai+']}];
+          console.log(JSON.stringify(inputs.map(config => main(config))));
+        """
+        configs = json.loads(subprocess.check_output(["node", "-e", source], cwd=ROOT))
+        for config in configs:
+            self.assertEqual(config["__flclashRules"]["blockedRules"], 44)
+            self.write("config.yaml", config)
+            subprocess.run(self.command + ["-t"], check=True, cwd=self.home, timeout=15)
+
     def start(self, american, info_only=()):
         servers = {}
         for key in ("gw", "nano"):

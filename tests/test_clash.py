@@ -603,7 +603,7 @@ class MergeTests(unittest.TestCase):
         self.assertTrue(clash._group_by_name(merged, "战略转移"))
         self.assertIn("DOMAIN-SUFFIX,bilibili.com,DIRECT", merged["rules"])
 
-    def test_rules_for_absent_targets_are_skipped(self):
+    def test_no_source_rejects_protected_rules_and_skips_missing_academic_target(self):
         config = {
             "proxies": [{"name": "🇯🇵 日本-01", "type": "ss", "server": "jp", "port": 443}],
             "proxy-groups": [
@@ -621,6 +621,9 @@ class MergeTests(unittest.TestCase):
         self.assertIsNone(clash._group_by_name(merged, "Ai稳定选择"))
         targets = {rule.split(",")[2] for rule in merged["rules"] if len(rule.split(",")) > 2}
         self.assertTrue(targets <= {"DIRECT", "REJECT"})
+        self.assertEqual(len(merged["rules"]), 109)
+        self.assertIn("DOMAIN-SUFFIX,openai.com,REJECT", merged["rules"])
+        self.assertIn("DOMAIN,scholar.google.com,REJECT", merged["rules"])
         self.assertIn("DOMAIN-SUFFIX,tailscale.io,DIRECT", merged["rules"])
         self.assertEqual(merged["rules"][-1], "MATCH,漏网之鱼")
 
@@ -654,7 +657,31 @@ class MergeTests(unittest.TestCase):
         self.assertNotIn("proxy-groups", merged)
         targets = {rule.split(",")[2] for rule in merged["rules"] if len(rule.split(",")) > 2}
         self.assertTrue(targets <= {"DIRECT", "REJECT"})
+        self.assertEqual(len(merged["rules"]), 109)
+        self.assertIn("DOMAIN-SUFFIX,google.com,REJECT", merged["rules"])
+        self.assertIn("DOMAIN,scholar.google.com.hk,REJECT", merged["rules"])
+        self.assertEqual(clash.apply_customizations(merged, self.rule_sets), merged)
         self.assertEqual(merged["rules"][-1], "MATCH,DIRECT")
+
+    def test_upstream_direct_ai_group_is_replaced_and_other_groups_survive(self):
+        upstream = [{"name": name, "type": "select", "proxies": ["DIRECT"]}
+                    for name in ("学术访问", "学术搜索", "Google")]
+        config = {
+            "proxy-groups": [
+                {"name": "Ai+", "type": "url-test", "use": ["fixture"], "include-all": True,
+                 "filter": ".*", "default-selected": "DIRECT", "empty-fallback": "DIRECT"},
+                *upstream,
+            ],
+            "rules": ["DOMAIN-SUFFIX,openai.com,DIRECT", "MATCH,Google"],
+        }
+        merged = clash.apply_customizations(config, self.rule_sets)
+        self.assertEqual(merged["proxy-groups"], [
+            {"name": "Ai+", "type": "select", "proxies": ["REJECT"]}, *upstream,
+        ])
+        expected = [re.sub(r",(Ai\+|学术搜索)$", ",REJECT", rule)
+                    for rule in clash._expand_custom_rules(self.rule_sets)]
+        self.assertEqual(merged["rules"], expected + ["MATCH,Google"])
+        self.assertEqual(clash.apply_customizations(merged, self.rule_sets), merged)
 
 
 class ScriptGenerationTests(unittest.TestCase):

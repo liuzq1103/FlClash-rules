@@ -442,7 +442,7 @@ test("proxy-providers subscription resolves US nodes at runtime", () => {
   assert.equal(result.__flclashRules.mode, "provider");
 });
 
-test("no usable node source keeps the config loadable and skips AI rules", () => {
+test("no usable node source rejects AI rules before upstream defaults", () => {
   const config = {
     // A new airport with no US-named node and no provider to resolve.
     proxies: [
@@ -478,8 +478,9 @@ test("no usable node source keeps the config loadable and skips AI rules", () =>
   const marker = plain(result.__flclashRules);
   assert.equal(marker.applied, true);
   assert.equal(marker.mode, "no-nodes");
-  const expectedRules = customRules.filter(rule =>
-    ["DIRECT", "REJECT"].includes(rule.split(",")[2]));
+  const expectedRules = customRules.filter(rule => !rule.endsWith(",学术访问"))
+    .map(rule => rule.replace(/,(Ai\+|学术搜索)$/, ",REJECT"));
+  assert.equal(marker.blockedRules, 44);
   assert.equal(marker.rules, expectedRules.length);
   assert.deepEqual(plain(result.rules.slice(0, marker.rules)), plain(expectedRules));
   assert.ok(marker.warnings.some((warning) => warning.includes("no usable AI node source")));
@@ -488,9 +489,13 @@ test("no usable node source keeps the config loadable and skips AI rules", () =>
 test("a subscription without proxy-groups degrades without breaking", () => {
   const { main } = loadMain();
   const config = { rules: ["MATCH,漏网之鱼"] };
-  const result = loadMain().main(config);
+  const result = main(config);
 
   assert.equal(result.__flclashRules.mode, "degraded");
+  assert.equal(result.__flclashRules.blockedRules, 44);
+  assert.ok(result.rules.includes("DOMAIN,scholar.google.com,REJECT"));
+  assert.ok(result.rules.includes("DOMAIN-SUFFIX,openai.com,REJECT"));
+  assert.deepEqual(plain(main(result)), plain(result));
   assertNoDanglingTargets(result);
   // Only DIRECT/REJECT rules can survive when no group exists at all.
   for (const rule of result.rules) {

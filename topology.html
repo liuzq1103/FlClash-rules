@@ -35,11 +35,13 @@ footer{font-size:13px;color:#496569;margin-top:18px}
 @media(max-width:740px){.grid,dl{grid-template-columns:1fr}main{padding:22px 14px}article,section,aside{padding:20px}dl{gap:10px}}
 </style>
 <main>
-  <header><div><small>FlClash　/　多订阅分流</small><h1>这次访问会走哪里？</h1></div><span class="stamp">OFFLINE · 1.2</span></header>
+  <header><div><small>FlClash　/　多订阅分流</small><h1>这次访问会走哪里？</h1></div><span class="stamp">OFFLINE · 1.3</span></header>
   <p>切换业务和来源状态，查看默认路径及手动选择的影响。所有状态均为模拟值。</p>
   <div class="grid">
     <section>
       <div class="row"><strong>模拟条件</strong><button id="reset">恢复默认</button></div>
+      <label for="profile">配置示例</label>
+      <select id="profile"><option value="dual">双源 · gw + nano</option><option value="triple">三源 · gw1 + gw2 + nano</option></select>
       <label for="site">访问目标</label>
       <select id="site">
         <option value="ai">Google Scholar · 搜索</option><option value="ai">AI 与 Google</option>
@@ -48,8 +50,12 @@ footer{font-size:13px;color:#496569;margin-top:18px}
         <option value="academic">学术访问 · 期刊</option><option value="other">漏网之鱼 · 未命中</option>
         <option value="local">本地网络</option><option value="reject">已列入规则的广告</option>
       </select>
-      <label for="gw">gw · 首选美国出口</label>
+      <label for="gw" id="firstLabel">gw · 首选美国出口</label>
       <select id="gw"><option value="us">有可用美国节点</option><option value="other">只有非美国节点</option><option value="down">美国节点探测失败</option><option value="empty">无节点</option></select>
+      <div id="second" hidden>
+        <label for="gw2">gw2 · 备用美国出口</label>
+        <select id="gw2"><option value="us">有可用美国节点</option><option value="other">只有非美国节点</option><option value="down">美国节点探测失败</option><option value="empty">无节点</option></select>
+      </div>
       <label for="nano">nano · 首选大流量出口</label>
       <select id="nano"><option value="us">有可用美国节点</option><option value="other">只有非美国节点</option><option value="down">美国节点探测失败</option><option value="empty">无节点</option></select>
       <label for="choice">业务组选择</label><select id="choice"></select>
@@ -61,8 +67,8 @@ footer{font-size:13px;color:#496569;margin-top:18px}
   <aside>
     <h2>三条选择原则</h2>
     <dl>
-      <div><dt>Ai+ · 只选美国</dt><dd>自动回退按 gw、nano 顺序找健康节点。也可固定来源或手选合格节点。测速备用跨来源比较，容差 50 ms。</dd></div>
-      <div><dt>大流量 · 默认 nano</dt><dd>不限地区。即使 nano 为空也不会自动使用 gw。手选 gw 会消耗其额度，手选 DIRECT 会直连。</dd></div>
+      <div><dt>Ai+ · 只选美国</dt><dd>双源先 gw 后 nano。三源先 gw1 后 gw2，排除 nano。测速备用仅比较 AI 名单中的来源，容差 50 ms。</dd></div>
+      <div><dt>大流量 · 默认 nano</dt><dd>不限地区。nano 为空时拒绝连接。双源可手选 gw，三源示例只允许 nano。两种配置都可以手选 DIRECT 直连。</dd></div>
       <div><dt>未命中 · 默认直连</dt><dd>漏网之鱼可改选大流量或 Ai+。学术访问可改选 Ai+。多源下 Scholar 直接归入 Ai+。</dd></div>
     </dl>
   </aside>
@@ -70,13 +76,16 @@ footer{font-size:13px;color:#496569;margin-top:18px}
 </main>
 <script>
 const get = id => document.getElementById(id);
-const choices = {
-  ai: ["Ai稳定选择 · 自动回退","美国·gw","美国·nano","Ai测速备用"],
-  bulk: ["大流量-nano","大流量-gw","DIRECT"],
-  academic: ["DIRECT","Ai+"], other: ["DIRECT","大流量","Ai+"],
-  local: ["DIRECT"], reject: ["REJECT"]
-};
-function resolve(site, choice, gw, nano) {
+function options(triple) {
+  return {
+    ai: ["Ai稳定选择 · 自动回退", ...(triple ? ["美国·gw1","美国·gw2"] : ["美国·gw","美国·nano"]), "Ai测速备用"],
+    bulk: triple ? ["大流量-nano","DIRECT"] : ["大流量-nano","大流量-gw","DIRECT"],
+    academic: ["DIRECT","Ai+"], other: ["DIRECT","大流量","Ai+"],
+    local: ["DIRECT"], reject: ["REJECT"]
+  };
+}
+function resolve(site, choice, gw, nano, gw2) {
+  const triple = gw2 !== undefined;
   const path = [];
   const finish = (exit, detail, warn=false) => ({path, exit, detail, warn});
   if (site === "reject") return finish("REJECT","拦截规则优先。", true);
@@ -86,20 +95,20 @@ function resolve(site, choice, gw, nano) {
   if (site === "bulk" || choice === "大流量") {
     path.push("大流量");
     if (choice === "DIRECT") return finish("DIRECT","手动选择直连。");
-    const key = choice === "大流量-gw" ? "gw" : "nano";
+    const key = !triple && choice === "大流量-gw" ? "gw" : "nano";
     path.push("大流量-" + key);
     if ((key === "gw" ? gw : nano) === "empty") return finish("REJECT","选定来源为空。不会自动切换来源。", true);
     return finish(key + " · 全地区测速", "使用独立的 204 探针。美国探针状态不决定此出口。" + (key === "gw" ? " 此为手动选择，会消耗 gw 额度。" : ""));
   }
   if (choice === "DIRECT") return finish("DIRECT","使用本地网络。");
   path.push("Ai+");
-  const pool = {gw, nano};
+  const pool = triple ? {gw1: gw, gw2} : {gw, nano};
   if (choice === "Ai测速备用") path.push(choice);
   else {
     path.push("Ai稳定选择");
     if (choice.startsWith("美国·")) {
       path.push(choice);
-      for (const key of Object.keys(pool)) if (!choice.endsWith(key)) delete pool[key];
+      for (const key of Object.keys(pool)) if (choice !== "美国·" + key) delete pool[key];
     } else path.push("美国自动回退");
   }
   const healthy = Object.keys(pool).filter(key => pool[key] === "us");
@@ -111,7 +120,8 @@ function resolve(site, choice, gw, nano) {
   return finish("REJECT","过滤后美国池为空，不回退到直连或其他地区。",true);
 }
 function render() {
-  const outcome = resolve(get("site").value, get("choice").value, get("gw").value, get("nano").value);
+  const outcome = resolve(get("site").value, get("choice").value, get("gw").value, get("nano").value,
+    get("profile").value === "triple" ? get("gw2").value : undefined);
   const steps = [get("site").selectedOptions[0].text, ...outcome.path];
   get("route").replaceChildren(...steps.map(step => {
     const item = document.createElement("li");
@@ -123,13 +133,18 @@ function render() {
   get("detail").textContent = outcome.detail;
 }
 function loadChoices() {
+  const triple = get("profile").value === "triple";
+  get("firstLabel").textContent = (triple ? "gw1" : "gw") + " · 首选美国出口";
+  get("second").hidden = !triple;
+  const choices = options(triple);
   get("choice").replaceChildren(...choices[get("site").value].map(name => new Option(name,name)));
   render();
 }
 get("site").onchange = loadChoices;
-for (const id of ["gw","nano","choice"]) get(id).onchange = render;
+get("profile").onchange = loadChoices;
+for (const id of ["gw","gw2","nano","choice"]) get(id).onchange = render;
 get("reset").onclick = () => {
-  for (const id of ["site","gw","nano"]) get(id).selectedIndex = 0;
+  for (const id of ["profile","site","gw","gw2","nano"]) get(id).selectedIndex = 0;
   loadChoices();
 };
 loadChoices();

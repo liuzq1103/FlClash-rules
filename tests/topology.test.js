@@ -17,4 +17,11 @@ test("offline route simulation distinguishes empty pools and failed health check
   assert.equal(route("bulk", "大流量-gw", "us", "empty").exit, "gw · 全地区测速");
   assert.equal(route("academic", "DIRECT", "empty", "empty").exit, "DIRECT");
   assert.equal(route("other", "大流量", "us", "other").exit, "nano · 全地区测速");
+  assert.equal(route("ai", "Ai稳定选择 · 自动回退", "down", "us", "us").exit, "gw2 · 美国节点");
+  assert.equal(route("ai", "Ai稳定选择 · 自动回退", "empty", "us", "other").exit, "REJECT");
+  assert.equal(route("ai", "美国·gw2", "us", "us", "empty").exit, "REJECT");
+  assert.equal(route("bulk", "大流量-nano", "us", "empty", "us").exit, "REJECT");
+  const triple = vm.runInNewContext(script.slice(0, script.indexOf("function render()")) + "\noptions(true)");
+  assert.deepEqual([...triple.bulk], ["大流量-nano", "DIRECT"]);
+  assert.deepEqual([...triple.ai], ["Ai稳定选择 · 自动回退", "美国·gw1", "美国·gw2", "Ai测速备用"]);
 });

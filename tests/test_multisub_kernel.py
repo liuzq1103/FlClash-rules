@@ -44,23 +44,67 @@ class Probe(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def fixture(single=False):
+def fixture(single=False, ai=None):
     source = """
       const vm = require('node:vm');
       const src = require('node:fs').readFileSync('dist/override.js','utf8');
       const main = vm.runInNewContext(src + '\\nmain');
       const single = process.argv[1] === 'single';
-      console.log(JSON.stringify(main({
+      const input = {
         ...(single ? {} : {'x-flclash-multisub': true}),
         'proxy-providers': {gw:{type:'file',path:'./gw.yaml'},nano:{type:'file',path:'./nano.yaml'}},
         'proxy-groups': [], rules:[single ? 'MATCH,DIRECT' : 'MATCH,REJECT']
-      })));
+      };
+      if (process.argv[2]) {
+        const ai = JSON.parse(process.argv[2]);
+        input['proxy-providers'] = Object.fromEntries(['nano', ...ai.slice().reverse()].map(
+          key => [key, {type:'file', path:`./${key}.yaml`}]));
+        input['x-flclash-policy'] = {
+          'ai-priority': ai, 'bulk-default':'nano', 'bulk-manual':['nano'], 'bulk-auto-fallback':false
+        };
+      }
+      console.log(JSON.stringify(main(input)));
     """
     flavor = "single" if single else "multi"
-    config = json.loads(subprocess.check_output(["node", "-e", source, flavor], cwd=ROOT))
+    args = ["node", "-e", source, flavor]
+    if ai:
+        args.append(json.dumps(ai))
+    config = json.loads(subprocess.check_output(args, cwd=ROOT))
     if config["__flclashRules"]["mode"] != ("provider" if single else "multi-provider"):
         raise AssertionError("fixture rejected")
     return config
+
+
+class ExampleTests(unittest.TestCase):
+    def test_example_bases_require_local_replacement_and_load_with_synthetic_urls(self):
+        text = (ROOT / "base.example.yaml").read_text(encoding="utf8")
+        first_line = text.splitlines()[0]
+        example = text[text.index("# " + first_line):]
+        sample = "\n".join(line.removeprefix("# ") for line in example.splitlines())
+        script = """
+          const fs = require('node:fs');
+          const main = require('node:vm').runInNewContext(fs.readFileSync('dist/override.js','utf8') + '\\nmain');
+          console.log(JSON.stringify(main(JSON.parse(fs.readFileSync(0, 'utf8')))));
+        """
+
+        def run(config):
+            return json.loads(subprocess.check_output(
+                ["node", "-e", script], cwd=ROOT, input=json.dumps(config).encode()))
+
+        for data, order in [(text, ["gw", "nano"]), (sample, ["gw1", "gw2"])]:
+            config = yaml.safe_load(data)
+            self.assertEqual(run(config)["__flclashRules"]["mode"], "rejected")
+            for key, source in config["proxy-providers"].items():
+                self.assertEqual(source["url"], f"REPLACE_{key.upper()}_LOCALLY")
+                source["url"] = f"https://{key}.example.test/demo"
+            output = run(config)
+            self.assertEqual(output["__flclashRules"]["version"], "1.3.0")
+            groups = {group["name"]: group for group in output["proxy-groups"]}
+            self.assertEqual(groups["美国自动回退"]["use"], order)
+            self.assertEqual(groups["大流量"]["proxies"][0], "大流量-nano")
+            self.assertEqual(run(output), output)
+            reordered = yaml.safe_load(yaml.safe_dump(output, allow_unicode=True, sort_keys=True))
+            self.assertEqual(run(reordered), output)
 
 
 @unittest.skipUnless(KERNEL, "set MIHOMO_BIN to test the local kernel")
@@ -109,7 +153,7 @@ class KernelTests(unittest.TestCase):
 
     def start(self, american, info_only=()):
         servers = {}
-        for key in ("gw", "nano"):
+        for key in self.config["proxy-providers"]:
             server = http.server.ThreadingHTTPServer((LOOPBACK, 0), Probe)
             server.healthy = True
             server.bulk_failed = threading.Event()
@@ -161,6 +205,32 @@ class KernelTests(unittest.TestCase):
         self.expect("大流量-nano", "all", ["[nano] fixture JP"])
         self.expect("美国自动回退", "all", ["REJECT"])
         self.expect("Ai测速备用", "all", ["REJECT"])
+
+    def test_policy_preserves_names_and_priority_across_failover(self):
+        self.config = fixture(ai=["gw-sync-1", "gw-reset"])
+        servers = self.start({"gw-sync-1", "gw-reset", "nano"})
+        first = "[gw-sync-1] fixture US 01"
+        second = "[gw-reset] fixture US 01"
+        self.expect("Ai稳定选择", "all", ["美国自动回退", "美国·gw-sync-1", "美国·gw-reset", first, second])
+        for name in ("美国自动回退", "Ai测速备用"):
+            self.expect(name, "all", [first, second])
+        self.expect("美国自动回退", "now", first)
+        servers["gw-sync-1"].healthy = False
+        self.expect("美国自动回退", "now", second)
+        servers["gw-sync-1"].healthy = True
+        self.expect("美国自动回退", "now", first)
+        self.expect("大流量", "all", ["大流量-nano", "DIRECT"])
+        servers["nano"].healthy = False
+        self.assertTrue(servers["nano"].bulk_failed.wait(10))
+        self.expect("大流量", "now", "大流量-nano")
+
+    def test_policy_does_not_borrow_bulk_us_nodes(self):
+        self.config = fixture(ai=["gw1", "gw2"])
+        self.start({"nano"})
+        self.expect("大流量-nano", "all", ["[nano] fixture JP", "[nano] fixture US 01"])
+        for name in ("美国·gw1", "美国·gw2", "美国自动回退", "Ai测速备用"):
+            self.expect(name, "all", ["REJECT"])
+        self.expect("Ai稳定选择", "now", "美国自动回退")
 
     def test_unmarked_provider_empty_us_pool_rejects_both_choices(self):
         self.config = fixture(single=True)

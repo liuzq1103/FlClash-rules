@@ -3,6 +3,8 @@
 /input/
 /output/
 /providers/
+/private/
+/Merge.yaml
 base.yaml
 *.local.yaml
 secrets.yaml

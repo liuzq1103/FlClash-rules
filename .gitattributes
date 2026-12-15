@@ -1,0 +1,5 @@
+# 仓库内一律使用 LF，避免不同平台的检出结果影响生成物比对和行号记录。
+* text=auto eol=lf
+# Windows 批处理例外：cmd.exe 解析标签和跳转时要求 CRLF。
+*.bat text eol=crlf
+*.cmd text eol=crlf

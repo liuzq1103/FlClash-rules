@@ -47,6 +47,31 @@ x-flclash-policy:
 3. 线上来源统一使用 `type: http` 和 HTTPS 地址。`interval` 如有设置，须为正整数秒。内核直连获取订阅，使用 `./providers/<来源键>.yaml` 缓存。自定义策略下 `proxy` 只能省略或写 `DIRECT`。不要自定义路径、过滤条件、请求头或代理链。
 4. 地址去重忽略主机名大小写、默认端口和片段，补齐缺省根路径，保留查询参数差异。脚本不联网，无法识别不同地址背后是否为同一服务。
 
+## 不绑定脚本：单文件导入
+
+不想在客户端里维护脚本时，用 `tools/refresh_merge.py` 把当前脚本的分组和规则直接写进一份私有文件。该文件按普通本地文件使用，不需要绑定脚本。
+
+1. 在仓库根目录新建 `private/`，参照 [base.example.yaml](base.example.yaml) 写 `private/Merge.yaml`：启用开关、可选的策略和来源，随后是空分组和单条 `MATCH,REJECT`。地址仍只写在私有副本里，每个来源的 `url` 单独占一行，可以带引号和行尾注释。
+2. 执行 `python tools/refresh_merge.py`。工具在本机运行 `dist/override.js`，把结果写到 `proxy-providers:` 之后，摘要里的来源数应与文件一致。
+3. 把 `private/Merge.yaml` 作为普通文件配置导入，不选自定义配置，也不绑定脚本。预览里应有 `Ai+`、`学术访问`、`大流量`、`漏网之鱼`，`__flclashRules.applied` 为 `true`、`mode` 为 `multi-provider`，末条为 `MATCH,漏网之鱼`。
+
+文件分三段。`proxy-providers:` 之前是文件头，原样保留；从它到下一个顶层键是来源，地址所在行原样保留，其余由工具整理；再往后是分组和规则，全部由工具生成。前两段由使用者维护，第三段不要手改。改了 `rules/` 或脚本后先执行 `python clash.py`，再重新生成并在客户端重新导入。`python tools/refresh_merge.py --check` 只检查是否最新，过期时返回 1，不写入。
+
+**个人附加规则**写在文件头的 `x-flclash-extra-rules`。它们排在全部脚本规则之后、末条 `MATCH` 之前，不会遮蔽公共规则。
+
+```yaml
+x-flclash-extra-rules:
+  - DOMAIN-SUFFIX,example.com,DIRECT
+  - DOMAIN-SUFFIX,example.net,Ai+
+  - IP-CIDR,203.0.113.0/24,REJECT,no-resolve
+```
+
+每条写成「类型,值,目标」。类型可用 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`；目标须为 `Ai+`、`学术访问`、`大流量`、`漏网之鱼`、`DIRECT` 或 `REJECT`，不能指向 `美国自动回退` 这样的内部子组。IP 规则须带掩码，只有 IP 规则可以带 `no-resolve`。取值不合法、已被在前的脚本规则或另一条附加规则覆盖、条件与另一条附加规则重复的条目都会被拒绝，文件保持不变，原因直接打印在终端。判断覆盖时不区分域名大小写。
+
+**手工改动不会被悄悄覆盖。** 分组和规则在上次生成之后被改过时，工具停止并列出差异：手工加的规则、被删除或改动的脚本规则、被改动的分组。要保留的规则写进 `x-flclash-extra-rules` 后重试；确认可以丢弃时加 `--force`。脚本、来源或策略有变化而分组和规则没人动过时直接重新生成，两边都变过时同样要求 `--force`。完全相同的重复行会自动并成一条。文件里有重复的键（例如同一个来源写了两遍）时工具也会停止，不会像 YAML 默认那样悄悄丢掉前一个。
+
+含附加规则的文件通不过脚本的重入校验：给它绑定脚本后只剩 `MATCH,REJECT`，全部连接被拒绝，解除绑定即可恢复。`private/` 已被 Git 忽略，工具不联网，出错时也不回显来源地址，仍不要分享该文件或其预览。
+
 ## 单订阅缺少可用出口时
 
 若预览显示 `no-nodes` 或 `degraded`，脚本会拒绝原本发往 `Ai+` 或 `学术搜索` 的自定义条件，避免落到直连兜底。当前共 44 条，含 Google、Scholar、开发服务及其他原本归入 `Ai+` 的域名。实际数量见 `__flclashRules.blockedRules`，逐项见 [规则变更](RULES-CHANGELOG.md)。请检查分组结构、来源和节点名称，恢复后重新执行脚本。
@@ -209,6 +234,9 @@ FlClash/
 ├── dist/
 │   ├── override.js          # 生成后粘贴到客户端
 │   └── server-policy.yaml   # 服务器 Mihomo 无秘密策略片段
+├── tools/
+│   ├── refresh_merge.py     # 把分组和规则编译进私有单文件
+│   └── scan_secrets.py      # 检查跟踪文件和历史里的隐私信息
 ├── docs/
 │   └── 服务器Mihomo维护说明.md
 ├── tests/

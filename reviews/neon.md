@@ -90,7 +90,7 @@
 
 | 路径 | 是否git跟踪 | 用途（仅凭路径与公开文档推断） | 具体判断依据 | 建议 | 风险 |
 |---|---|---|---|---|---|
-| `订阅来源/GW.yaml`、`订阅来源/liuzqGW.yaml`、`订阅来源/nanoPort.yaml` | 否（工作区 `.gitignore` 新增忽略，但 `origin/main` 尚未忽略！） | 原始订阅 YAML 副本 | 目录树元数据与 `docs/FlClash核查与验证.md:9` 提及 | 不确定（需用户判断）——若仅本机留档，建议移出仓库根目录；在主仓务必确认已忽略 | **极高**：含真实订阅节点与凭据；且 `origin/main` 的 `.gitignore` 尚无 `/订阅来源/`，在未合并 `.gitignore` 的分支/工作树上极易泄露 |
+| `订阅来源/` 下的 3 份订阅副本 | 否（工作区 `.gitignore` 新增忽略，但 `origin/main` 尚未忽略！） | 原始订阅 YAML 副本 | 目录树元数据与 `docs/FlClash核查与验证.md:9` 提及 | 不确定（需用户判断）——若仅本机留档，建议移出仓库根目录；在主仓务必确认已忽略 | **极高**：含真实订阅节点与凭据；且 `origin/main` 的 `.gitignore` 尚无 `/订阅来源/`，在未合并 `.gitignore` 的分支/工作树上极易泄露 |
 | `local/secrets.yaml`、`local/subscription.txt`、`local/ai.yaml`、`local/flclash-custom.yaml`、`local/unified.yaml`、`local/previous.yaml` | 否（已忽略） | `unified.py` 本机私有绑定、本地服务访问令牌、私有规则及生成的完整节点配置 | 目录树元数据与 `unified.py`、`docs/FlClash多订阅.md` | 不确定（需用户判断）——先保留于忽略目录，绝不入库 | **极高**：含节点凭据、本机订阅 token、Profile ID 映射 |
 | `local/backups/20261212-132725/`（含 `config.yaml`、`database.sqlite*`、`shared_preferences.json`、`repo-override.js`、`profiles/`、`scripts/`） | 否（已忽略） | 2026-12-12 FlClash 客户端一致性备份 | 目录树元数据与 `docs/FlClash核查与验证.md:23` | 保留（本机重要回滚备份，建议移至仓库外受保护目录） | **极高**：含真实订阅 URL、完整节点与客户端数据库 |
 | `local/tools/mihomo.exe` | 否（已忽略） | 本地校验用 Mihomo v1.19.34 可执行文件（61.2 MB） | `mihomo.exe -v` 实测 | 保留（后续测试与校验需要） | 低（体积大，勿入库） |

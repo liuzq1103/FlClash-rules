@@ -10,12 +10,15 @@ class SecretScanTests(unittest.TestCase):
     def test_public_and_private_paths(self):
         for name in ("base.example.yaml", "examples/server-provider.example.yaml",
                      "rules/multisub.yaml", "rules/index.yml", "dist/server-policy.yaml",
-                     ".github/workflows/validate.yml", "reports/NEON.md"):
+                     ".github/workflows/validate.yml", "reports/NEON.md", "tools/refresh_merge.py",
+                     "tests/test_refresh_merge.py"):
             self.assertFalse(scan_secrets.private_path(name), name)
         for name in ("base.yaml", "nested/BASE.yml", "providers/a.yaml", "Local/a.txt",
                      "FlClash/a", "Mihomo/a", "nested/profiles/a", "cache/a", "input/a",
                      "output/a", "订阅来源/a", "rules/demo.local.yaml", "demo.db",
-                     "demo.json", "private.yaml", "rules/../private.yaml"):
+                     "demo.json", "private.yaml", "rules/../private.yaml", "Merge.yaml",
+                     "nested/private/Merge.yaml", "merge.yml", "demo.sqlite",
+                     "demo.sqlite3", "nested/app.db", "MERGE.yaml"):
             self.assertTrue(scan_secrets.private_path(name), name)
 
     def test_private_history_or_index_stops_before_reading_contents(self):

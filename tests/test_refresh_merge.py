@@ -1,0 +1,553 @@
+import ipaddress
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import yaml
+
+import clash
+
+sys.path.insert(0, str(clash.BASE_DIR / "tools"))
+import refresh_merge as tool  # noqa: E402
+
+COPIES = ("tools/refresh_merge.py", "clash.py", "dist/override.js")
+# 合成基座：三个互不相同的占位来源，不含任何真实地址。
+BASE = """x-flclash-multisub: true
+mode: rule
+x-flclash-policy:
+  ai-priority: [gw1, gw2]
+  bulk-default: nano
+  bulk-manual: [nano]
+  bulk-auto-fallback: false
+proxy-providers:
+  gw1:
+    type: http
+    url: "https://one.example.com/feed"
+    interval: 86400
+  gw2:
+    type: http
+    url: https://two.example.com/feed
+    interval: 86400
+  nano:
+    type: http
+    url: https://three.example.com/feed
+    interval: 86400
+proxy-groups: []
+rules:
+  - MATCH,REJECT
+"""
+SPLIT = "proxy-providers:\n"
+ONE = '    url: "https://one.example.com/feed"\n'
+TWO = "    url: https://two.example.com/feed\n"
+URL_LINES = [
+    '    url: "https://one.example.com/feed"',
+    "    url: https://two.example.com/feed",
+    "    url: https://three.example.com/feed",
+]
+SOURCE_ORDER = ["type", "url", "interval", "proxy", "path", "override",
+                "exclude-filter", "exclude-type", "health-check"]
+BANK = "DOMAIN-SUFFIX,cmbchina.com,DIRECT"
+GOOGLE = "DOMAIN-SUFFIX,google,Ai+"
+FINAL = "MATCH,漏网之鱼"
+SCRIPT_RULE = "DOMAIN-SUFFIX,chatgpt.com,Ai+"
+HAND_GROUP = "  - name: Mine\n    type: select\n    proxies: [DIRECT]\n"
+
+
+def in_header(text):
+    """把 text 写到文件头末尾，也就是 proxy-providers: 的前一行。"""
+    return BASE.replace(SPLIT, text + SPLIT, 1)
+
+
+def with_extras(*extras):
+    return in_header("x-flclash-extra-rules:\n" + "".join("  - " + extra + "\n" for extra in extras))
+
+
+def add_group(text):
+    """在生成结果的分组列表末尾加一个手工分组。"""
+    return text.replace("\nrules:\n", "\n" + HAND_GROUP + "rules:\n", 1)
+
+
+class RefreshMergeTests(unittest.TestCase):
+    """在临时目录里用合成基座运行 tools/refresh_merge.py，不读取私有文件。"""
+
+    def setUp(self):
+        if not shutil.which("node"):
+            self.skipTest("node is required")
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        for relative in COPIES:
+            target = self.root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(clash.BASE_DIR / relative, target)
+        (self.root / "private").mkdir()
+        self.target = self.root / "private" / "Merge.yaml"
+
+    def run_tool(self, *args):
+        return subprocess.run(
+            [sys.executable, "tools/refresh_merge.py", *args], cwd=self.root,
+            capture_output=True, encoding="utf8", env=dict(os.environ, PYTHONUTF8="1"),
+        )
+
+    def write(self, text=BASE):
+        self.target.write_bytes(text.encode("utf8"))
+        return self.target.read_bytes()
+
+    def text(self):
+        return self.target.read_text(encoding="utf8")
+
+    def data(self):
+        return yaml.safe_load(self.text())
+
+    def generate(self, text=BASE):
+        """从给定的原始基座生成一次，返回生成后的文本。"""
+        self.write(text)
+        result = self.run_tool()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return self.text()
+
+    def url_lines(self):
+        block = self.text().split("proxy-groups:")[0]
+        return [line for line in block.splitlines() if line.startswith("    url:")]
+
+    def assert_stops(self, text, message, *args):
+        """以 text 为文件内容运行工具：应当停止、不写入，输出含 message 且不含来源地址。"""
+        self.write(text)
+        result = self.run_tool(*args)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(message, result.stdout)
+        self.assertNotIn("example.com/feed", result.stdout + result.stderr)
+        self.assertEqual(self.target.read_bytes(), text.encode("utf8"))
+        return result
+
+    def test_generates_body_and_keeps_source_lines(self):
+        self.write()
+        result = self.run_tool()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        data = self.data()
+        self.assertEqual(self.url_lines(), URL_LINES)
+        self.assertEqual([group["name"] for group in data["proxy-groups"]][:4],
+                         ["Ai+", "学术访问", "大流量", "漏网之鱼"])
+        self.assertEqual(data["__flclashRules"], {
+            "applied": True, "version": "1.3.0", "mode": "multi-provider",
+            "rules": len(data["rules"]), "warnings": [],
+        })
+        # __flclashMerge 记录附加规则、脚本输出的指纹和文件体的指纹，放在文件末尾。
+        marker = data["__flclashMerge"]
+        self.assertEqual(list(data)[-2:], ["__flclashRules", "__flclashMerge"])
+        self.assertEqual(sorted(marker), ["body", "extra-rules", "script"])
+        self.assertEqual(marker["extra-rules"], [])
+        for key in ("script", "body"):
+            self.assertRegex(marker[key], r"^[0-9a-f]{16}$")
+        self.assertEqual(data["rules"][-1], FINAL)
+        for provider in data["proxy-providers"].values():
+            self.assertEqual(list(provider), SOURCE_ORDER)
+        generated = self.target.read_bytes()
+        self.assertFalse(generated.startswith(b"\xef\xbb\xbf"))
+        self.assertNotIn(b"\r", generated)
+        again = self.run_tool()
+        self.assertEqual(again.returncode, 0, again.stdout)
+        self.assertIn("已是最新", again.stdout)
+        self.assertEqual(self.target.read_bytes(), generated)
+        self.assertEqual(self.run_tool("--check").returncode, 0)
+        self.assertNotIn("example.com/feed", again.stdout)
+
+    def test_extra_rules_precede_final_match(self):
+        self.generate(with_extras(BANK, GOOGLE))
+        data = self.data()
+        self.assertEqual(data["rules"][-3:], [BANK, GOOGLE, FINAL])
+        self.assertEqual(data["__flclashRules"]["rules"], 157)
+        self.assertEqual(len(data["rules"]), 159)
+        self.assertEqual(data["__flclashMerge"]["extra-rules"], [BANK, GOOGLE])
+        # 摘要里的脚本条数是脚本注入的条数，不含附加规则。
+        self.assertIn("159 条规则（脚本 157 条，附加 2 条）", self.run_tool().stdout)
+        # 从文件头删掉一条附加规则后，旧文件体里的那一条随之消失，不算手工规则。
+        self.write(self.text().replace("  - " + GOOGLE + "\n", "", 1))
+        result = self.run_tool()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.data()["rules"][-2:], [BANK, FINAL])
+        # 旧版工具的标记没有脚本指纹，重新生成时补上。
+        fingerprint = self.data()["__flclashMerge"]["script"]
+        legacy = re.sub(r"(?m)^  script: [0-9a-f]{16}\n", "", self.text(), count=1)
+        self.assertNotIn("script:", legacy)
+        self.write(legacy)
+        result = self.run_tool()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        marker = self.data()["__flclashMerge"]
+        self.assertEqual(marker["extra-rules"], [BANK])
+        self.assertEqual(marker["script"], fingerprint)
+        self.assertRegex(marker["body"], r"^[0-9a-f]{16}$")
+        self.assertEqual(self.run_tool("--check").returncode, 0)
+
+    def test_accepts_ip_extras_with_masks(self):
+        extras = ["IP-CIDR,203.0.113.0/24,REJECT,no-resolve", "IP-CIDR6,2001:db8::/32,大流量"]
+        self.generate(with_extras(*extras))
+        self.assertEqual(self.data()["rules"][-3:], extras + [FINAL])
+        self.assertEqual(self.data()["__flclashMerge"]["extra-rules"], extras)
+
+    def test_rejects_unusable_extras(self):
+        cases = [
+            # 附加规则排在全部脚本规则之后，被前面任何一条覆盖都不会生效。域名不区分大小写。
+            (["DOMAIN-SUFFIX,google.com,Ai+"], "已被 DOMAIN-SUFFIX,google.com,Ai+ 覆盖"),
+            (["DOMAIN-SUFFIX,GOOGLE.com,Ai+"], "已被 DOMAIN-SUFFIX,google.com,Ai+ 覆盖"),
+            (["DOMAIN,dl.google.com,DIRECT"], "已被 DOMAIN,dl.google.com,大流量 覆盖"),
+            (["IP-CIDR,10.1.2.0/24,REJECT,no-resolve"], "已被 IP-CIDR,10.0.0.0/8,DIRECT,no-resolve 覆盖"),
+            (["IP-CIDR6,fd12::/64,REJECT,no-resolve"], "已被 IP-CIDR6,fc00::/7,DIRECT,no-resolve 覆盖"),
+            # 附加规则之间同样首条命中生效；条件相同就重复，与目标无关。
+            (["DOMAIN-SUFFIX,example.com,DIRECT", "DOMAIN,a.example.com,REJECT"],
+             "已被 DOMAIN-SUFFIX,example.com,DIRECT 覆盖"),
+            (["DOMAIN-KEYWORD,example,DIRECT", "DOMAIN,www.example.com,REJECT"],
+             "已被 DOMAIN-KEYWORD,example,DIRECT 覆盖"),
+            (["DOMAIN-SUFFIX,example.com,DIRECT", "DOMAIN-SUFFIX,example.com,REJECT"], "条件重复"),
+            (["DOMAIN,Example.com,DIRECT", "DOMAIN,example.com,REJECT"], "条件重复"),
+            # 类型、目标、no-resolve 和取值。
+            (["DOMAIN-SUFFIX,example.com,NoSuchGroup"], "目标须为"),
+            # 指向内部子组会绕过界面上的手选。
+            (["DOMAIN-SUFFIX,example.com,美国·gw1"], "目标须为"),
+            (["DOMAIN-SUFFIX,example.com,DIRECT,no-resolve"], "只有 IP 规则可以带 no-resolve"),
+            (["PROCESS-NAME,example.exe,DIRECT"], "类型须为"),
+            (["DOMAIN-SUFFIX,example.com,DIRECT,extra"], "无法识别"),
+            (["DOMAIN-SUFFIX,example.com"], "无法识别"),
+            (["DOMAIN-KEYWORD,,DIRECT"], "无法识别"),
+            (["IP-CIDR,203.0.113.0,DIRECT"], "不合法"),  # 缺掩码
+            (["IP-CIDR,203.0.113.0/33,DIRECT"], "不合法"),
+            (["IP-CIDR,::1/128,DIRECT"], "不合法"),  # 协议族与类型不符
+            (["IP-CIDR6,203.0.113.0/24,DIRECT"], "不合法"),
+            (["DOMAIN-SUFFIX,.example.com,DIRECT"], "不合法"),
+            (["DOMAIN-SUFFIX,example.com.,DIRECT"], "不合法"),
+            (["DOMAIN,exa mple.com,DIRECT"], "不合法"),
+            (["DOMAIN-KEYWORD,exa mple,DIRECT"], "不合法"),
+        ]
+        for extras, message in cases:
+            with self.subTest(extras=extras):
+                self.assert_stops(with_extras(*extras), message)
+
+    def test_empty_extras_mean_none(self):
+        for text in (in_header("x-flclash-extra-rules:\n"), in_header("x-flclash-extra-rules: []\n"),
+                     in_header("x-flclash-extra-rules:   # 以后再写\n")):
+            with self.subTest(text=text[-40:]):
+                self.generate(text)
+                self.assertEqual(self.data()["__flclashMerge"]["extra-rules"], [])
+        self.assert_stops(in_header("x-flclash-extra-rules: none\n"), "x-flclash-extra-rules 必须是列表")
+        self.assert_stops(with_extras("[a, b]"), "每条附加规则须是非空字符串")
+
+    def test_redacts_addresses_in_errors(self):
+        pasted = "IP-CIDR,https://sub.example.org/x?token=abc,DIRECT"
+        result = self.assert_stops(with_extras(pasted), "不合法")
+        self.assertIn("<已隐去>", result.stdout)
+        for part in ("example.org", "token=abc"):
+            self.assertNotIn(part, result.stdout + result.stderr)
+
+    def test_stops_for_manual_rules_and_collapses_duplicates(self):
+        generated = self.generate()
+        manual = generated.replace("  - " + FINAL, "  - DOMAIN-SUFFIX,example.org,DIRECT\n  - " + FINAL)
+        self.assert_stops(manual, "1 条工具无法复现的规则", "--check")
+        self.assert_stops(manual, "1 条工具无法复现的规则")
+        self.assert_stops(manual, "DOMAIN-SUFFIX,example.org,DIRECT")
+        result = self.run_tool("--force")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("已按 --force 重建文件体", result.stdout)
+        self.assertEqual(self.text(), generated)
+
+        # 基线里已有的规则重复出现时不携带新信息，重新生成时收敛为一条。
+        line = "  - " + SCRIPT_RULE
+        self.assertIn(line, generated.splitlines())
+        result = self.assert_stops(generated.replace(line, line + "\n" + line), "需要重新生成", "--check")
+        result = self.run_tool()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("清理了 1 条重复规则", result.stdout)
+        self.assertEqual(self.text(), generated)
+
+    def test_refuses_handwritten_body_without_marker(self):
+        # 没有标记的文件不是本工具生成的：带了手工规则或手工分组都要停下，不能当作原始基座覆盖。
+        handwritten = BASE.replace("  - MATCH,REJECT\n", "  - MATCH,REJECT\n  - DOMAIN,example.net,DIRECT\n")
+        # 手工规则恰好与脚本规则同文时也不能吞掉。
+        disguised = BASE.replace("  - MATCH,REJECT\n", "  - " + SCRIPT_RULE + "\n  - MATCH,REJECT\n")
+        expected = self.generate()
+        for text, message in ((handwritten, "1 条工具无法复现的规则"),
+                              (disguised, "1 条工具无法复现的规则"),
+                              (BASE.replace("proxy-groups: []\n", "proxy-groups:\n" + HAND_GROUP),
+                               "没有成功的 __flclashRules 标记")):
+            with self.subTest(message=message):
+                self.assert_stops(text, message)
+                result = self.run_tool("--force")
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(self.text(), expected)
+        # 去掉手工内容后就是原始基座，可以直接生成。
+        self.write()
+        self.assertEqual(self.run_tool().returncode, 0)
+
+    def test_refuses_edited_groups_and_deleted_rules(self):
+        generated = self.generate(with_extras(BANK))
+        # 脚本没有变化时，文件体与生成结果的任何差异都是手工改动。
+        edited = add_group(generated)
+        self.assertNotEqual(edited, generated)
+        self.assert_stops(edited, "1 个分组与上次生成的不一致")
+        removed = generated.replace("  - " + SCRIPT_RULE + "\n", "", 1)
+        result = self.assert_stops(removed, "1 条规则在上次生成后被删除或改动")
+        self.assertIn(SCRIPT_RULE, result.stdout)
+        changed = generated.replace(SCRIPT_RULE, "DOMAIN-SUFFIX,chatgpt.com,大流量", 1)
+        self.assert_stops(changed, "1 条工具无法复现的规则")
+        # 只在文件体里加了一行注释：没有丢任何东西，重新生成即可。
+        noted = generated.replace("\nproxy-groups:\n", "\nproxy-groups:\n  # 我的备注\n", 1)
+        self.assertNotEqual(noted, generated)
+        self.write(noted)
+        result = self.run_tool()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.text(), generated)
+        # 确认之后恢复成生成结果，文件头里的附加规则照常生效。
+        result = self.run_tool("--force")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.text(), generated)
+        self.assertEqual(self.run_tool("--check").returncode, 0)
+
+    def test_rules_that_are_not_a_list_need_force(self):
+        generated = self.generate()
+        broken = re.sub(r"(?m)^rules:\n(?:  - .*\n)+", "rules: none\n", generated, count=1)
+        self.assertNotIn(SCRIPT_RULE, broken)
+        self.assert_stops(broken, "rules 不是规则列表")
+        result = self.run_tool("--force")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.text(), generated)
+
+    def test_source_and_policy_changes_do_not_need_force(self):
+        generated = self.generate()
+        # 来源段由使用者维护：换一个订阅地址不需要 --force。
+        rotated = generated.replace("https://three.example.com/feed\n", "https://five.example.com/feed\n")
+        self.assertNotEqual(rotated, generated)
+        self.generate(rotated)
+        self.assertIn("    url: https://five.example.com/feed", self.url_lines())
+        # 换来源：把 nano 换成 nanob，策略、缓存路径和节点前缀都要跟着改。分组随之变化，不算手工改分组。
+        replaced = (self.text().replace("  nano:\n", "  nanob:\n")
+                    .replace("bulk-default: nano\n", "bulk-default: nanob\n")
+                    .replace("bulk-manual: [nano]\n", "bulk-manual: [nanob]\n")
+                    .replace("providers/nano.yaml", "providers/nanob.yaml")
+                    .replace("'[nano] '", "'[nanob] '")
+                    .replace("https://five.example.com/feed", "https://four.example.com/feed"))
+        self.write(replaced)
+        result = self.run_tool()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(list(self.data()["proxy-providers"]), ["gw1", "gw2", "nanob"])
+        self.assertIn("    url: https://four.example.com/feed", self.url_lines())
+        self.assertIn("大流量-nanob", [group["name"] for group in self.data()["proxy-groups"]])
+        # 策略写在文件头：调整优先级同样会改变分组内容。
+        groups = yaml.safe_load(self.text())["proxy-groups"]
+        self.write(self.text().replace("  ai-priority: [gw1, gw2]\n", "  ai-priority: [gw2, gw1]\n", 1))
+        result = self.run_tool()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertNotEqual(yaml.safe_load(self.text())["proxy-groups"], groups)
+        self.assertEqual(self.run_tool("--check").returncode, 0)
+
+    def test_script_change_and_manual_edits(self):
+        generated = self.generate()
+        before = self.data()["proxy-groups"]
+        # 脚本变了，文件体没人动过：直接重新生成，不要求确认。这里只改测速地址，规则集没有变化。
+        script = self.root / "dist" / "override.js"
+        source = script.read_bytes()
+        old, new = b'"https://www.gstatic.com/generate_204"', b'"https://www.gstatic.com/generate_204_test"'
+        self.assertEqual(source.count(old), 1)
+        script.write_bytes(source.replace(old, new))
+        self.write(generated)
+        result = self.run_tool()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        regenerated = self.text()
+        self.assertNotEqual(regenerated, generated)
+        self.assertNotEqual(self.data()["proxy-groups"], before)
+        self.assertEqual(self.data()["rules"], yaml.safe_load(generated)["rules"])
+        # 脚本变了，同时文件体有手工改动：分不清差异来自哪里，须确认后才会覆盖。
+        self.assert_stops(add_group(generated), "分组和规则也有手工改动")
+        self.write(add_group(generated))
+        result = self.run_tool("--force")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.text(), regenerated)
+        # 新的指纹已记录：脚本不再变化时，手改分组又会被拦下。
+        self.assert_stops(add_group(regenerated), "1 个分组与上次生成的不一致")
+        # 手工加的规则无论脚本变没变都要拦下。
+        manual = regenerated.replace("  - " + FINAL, "  - DOMAIN-SUFFIX,example.org,DIRECT\n  - " + FINAL)
+        self.assert_stops(manual, "1 条工具无法复现的规则")
+
+    def test_check_reports_stale_file_without_writing(self):
+        self.generate()
+        stale = self.write(with_extras(BANK))
+        result = self.run_tool("--check")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("需要重新生成", result.stdout)
+        self.assertEqual(self.target.read_bytes(), stale)
+        self.assertEqual(self.run_tool().returncode, 0)
+        self.assertEqual(self.run_tool("--check").returncode, 0)
+
+    def test_normalizes_bom_and_line_endings(self):
+        for ending in (b"\r\n", b"\r"):
+            with self.subTest(ending=ending):
+                self.target.write_bytes(b"\xef\xbb\xbf" + BASE.encode("utf8").replace(b"\n", ending))
+                result = self.run_tool()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                generated = self.target.read_bytes()
+                self.assertFalse(generated.startswith(b"\xef\xbb\xbf"))
+                self.assertNotIn(b"\r", generated)
+                self.assertEqual(self.url_lines(), URL_LINES)
+        # 生成结果被另存为带 BOM 的 CRLF 后不再是最新的：--check 能发现，重新生成会写回 LF。
+        self.target.write_bytes(b"\xef\xbb\xbf" + generated.replace(b"\n", b"\r\n"))
+        result = self.run_tool("--check")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("需要重新生成", result.stdout)
+        self.assertEqual(self.run_tool().returncode, 0)
+        self.assertEqual(self.target.read_bytes(), generated)
+
+    def test_keeps_url_lines_as_written(self):
+        base = BASE.replace(ONE, '    url: "https://one.example.com/feed"   # 主线路\n').replace(
+            "  gw2:\n", '  "gw2":\n').replace(
+            TWO, "    url: 'https://two.example.com/feed'\n").replace(
+            "    url: https://three.example.com/feed\n", "    url: https://three.example.com/feed#tag\n")
+        self.generate(base)
+        self.assertEqual(self.url_lines(), [
+            '    url: "https://one.example.com/feed"   # 主线路',
+            "    url: 'https://two.example.com/feed'",
+            "    url: https://three.example.com/feed#tag",
+        ])
+        self.assertEqual(list(self.data()["proxy-providers"]), ["gw1", "gw2", "nano"])
+        self.assertEqual(self.data()["proxy-providers"]["nano"]["url"], "https://three.example.com/feed#tag")
+
+        folded = BASE.replace(ONE, "    url: >\n      https://one.example.com/feed\n")
+        flow = BASE.replace("  gw2:\n    type: http\n" + TWO + "    interval: 86400\n",
+                            '  gw2: {type: http, url: "https://two.example.com/feed", interval: 86400}\n')
+        self.assertNotEqual(flow, BASE)
+        self.assert_stops(folded, "来源 gw1 的 url 须单独写成一行")
+        self.assert_stops(flow, "来源 gw2 的 url 须单独写成一行")
+        self.assert_stops(BASE.replace(TWO, ""), "来源 gw2 须有且只有一个 url")
+
+    def test_rejects_duplicate_yaml_keys(self):
+        # YAML 默认让后一个键覆盖前一个，会悄悄丢掉使用者写的内容。
+        for text, message in [
+            (BASE.replace("mode: rule\n", "mode: rule\nmode: global\n"), "的键 'mode' 重复"),
+            (BASE.replace(ONE, ONE + "    url: https://four.example.com/feed\n"), "的键 'url' 重复"),
+            (BASE.replace("  gw2:\n", "  gw2:\n    type: http\n  gw2:\n"), "的键 'gw2' 重复"),
+            (in_header("x-flclash-extra-rules:\n  - DOMAIN,a.com,DIRECT\nx-flclash-extra-rules:\n"
+                       "  - DOMAIN,b.com,DIRECT\n"), "的键 'x-flclash-extra-rules' 重复"),
+        ]:
+            with self.subTest(message=message):
+                self.assert_stops(text, message)
+        self.assert_stops(BASE.replace("  bulk-auto-fallback: false\n", "  bulk-auto-fallback: [false\n"),
+                          "YAML 无法解析")
+        self.assert_stops(in_header("x-note: 2026-12-14\n"), "未加引号的日期")
+
+    def test_tolerates_comments_around_the_split_line(self):
+        base = in_header("# 占位样例 https://placeholder-1.example.com/feed 不能用作来源\n").replace(
+            SPLIT, "proxy-providers:   # 来源\n")
+        self.generate(base)
+        self.assertIn("proxy-providers:   # 来源\n", self.text())
+        self.assertIn("# 占位样例 https://placeholder-1.example.com/feed 不能用作来源\n", self.text())
+        self.assertEqual(self.run_tool("--check").returncode, 0)
+
+    def test_rejects_incomplete_base(self):
+        for text, message in [
+            (BASE.replace(ONE, ""), "来源 gw1 须有且只有一个 url"),
+            (BASE.replace(ONE, "    url: https://placeholder-1.example.com/feed\n"), "占位地址"),
+            (BASE.replace("  bulk-auto-fallback: false\n", ""), "多订阅校验"),
+            (in_header("rule-providers: {}\n"), "只能写在 proxy-providers: 之后：rule-providers"),
+            (BASE.replace("proxy-groups: []\n", "dns: {}\nproxy-groups: []\n"),
+             "只能写在 proxy-providers: 之前：dns"),
+            (BASE + "x-flclash-extra-rules: []\n", "只能写在 proxy-providers: 之前：x-flclash-extra-rules"),
+        ]:
+            with self.subTest(message=message):
+                self.assert_stops(text, message)
+
+
+class RefreshMergeUnitTests(unittest.TestCase):
+    """不启动子进程，直接检查工具里的判断函数。"""
+
+    def test_parse_normalizes_and_validates(self):
+        parse = tool.parse
+        net = ipaddress.ip_network("203.0.113.0/24")
+        self.assertEqual(parse("DOMAIN-SUFFIX,Example.COM,DIRECT"),
+                         ("DOMAIN-SUFFIX", "example.com", "DIRECT", False, None))
+        self.assertEqual(parse("DOMAIN-KEYWORD,Ads,DIRECT"), ("DOMAIN-KEYWORD", "ads", "DIRECT", False, None))
+        self.assertEqual(parse("IP-CIDR,203.0.113.9/24,DIRECT,no-resolve"), ("IP-CIDR", net, "DIRECT", True, net))
+        # 工具不解析的类型一律按无法识别处理，不参与遮蔽判断。
+        for rule in ("IP-CIDR,203.0.113.0,DIRECT", "IP-CIDR6,203.0.113.0/24,DIRECT",
+                     "DOMAIN-SUFFIX,a.com,DIRECT,no-resolve", "GEOIP,CN,DIRECT", "MATCH,漏网之鱼",
+                     "DOMAIN,a.com", "", None, ["DOMAIN,a.com,DIRECT"]):
+            with self.subTest(rule=rule):
+                self.assertIsNone(parse(rule))
+
+    def test_covers_follows_first_match(self):
+        parse = tool.parse
+        self.assertTrue(tool.covers(parse("DOMAIN-SUFFIX,google.com,Ai+"), parse("DOMAIN,WWW.Google.COM,REJECT")))
+        self.assertTrue(tool.covers(parse("DOMAIN,google.com,Ai+"), parse("DOMAIN,google.com,REJECT")))
+        self.assertTrue(tool.covers(parse("DOMAIN-KEYWORD,google,DIRECT"), parse("DOMAIN-SUFFIX,Google.com,Ai+")))
+        self.assertFalse(tool.covers(parse("DOMAIN,google.com,Ai+"), parse("DOMAIN-SUFFIX,google.com,REJECT")))
+        self.assertFalse(tool.covers(parse("DOMAIN-KEYWORD,google.com,DIRECT"), parse("DOMAIN,xgooglecom,REJECT")))
+        # 前一条带 no-resolve 时，遇到域名请求不解析，后一条不带 no-resolve 仍会生效。
+        wide = parse("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve")
+        self.assertTrue(tool.covers(wide, parse("IP-CIDR,10.1.2.0/24,REJECT,no-resolve")))
+        self.assertFalse(tool.covers(wide, parse("IP-CIDR,10.1.2.0/24,REJECT")))
+        self.assertTrue(tool.covers(parse("IP-CIDR,10.0.0.0/8,DIRECT"), parse("IP-CIDR,10.1.2.0/24,REJECT,no-resolve")))
+        self.assertFalse(tool.covers(parse("IP-CIDR,10.1.2.0/24,DIRECT"), parse("IP-CIDR,10.0.0.0/8,REJECT")))
+        self.assertFalse(tool.covers(parse("IP-CIDR,10.0.0.0/8,DIRECT"), parse("IP-CIDR6,::/0,REJECT")))
+        self.assertFalse(tool.covers(parse("IP-CIDR,10.0.0.0/8,DIRECT"), parse("DOMAIN,google.com,REJECT")))
+        self.assertFalse(tool.covers(None, parse("DOMAIN,google.com,REJECT")))
+        self.assertFalse(tool.covers(parse("GEOIP,CN,DIRECT"), parse("IP-CIDR,1.2.3.4/32,DIRECT")))
+
+    def test_redact_keeps_rule_text(self):
+        self.assertEqual(tool.redact("见 https://example.com/a?b=c 结束"), "见 <已隐去> 结束")
+        self.assertEqual(tool.redact("地址后带了 ?token=abc 也要隐去"), "地址后带了 <已隐去> 也要隐去")
+        long_key = "token=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+        self.assertNotIn(long_key[6:], tool.redact(long_key))
+        self.assertIn("<已隐去>", tool.redact(long_key))
+        for plain in ("DOMAIN-SUFFIX,example.com,Ai+", "x-flclash-extra-rules", "IP-CIDR,10.1.2.0/24,REJECT"):
+            with self.subTest(plain=plain):
+                self.assertEqual(tool.redact(plain), plain)
+
+    def test_loader_rejects_duplicate_keys_and_accepts_merge_keys(self):
+        self.assertEqual(tool.load("a: 1\nb:\n  - x\n"), {"a": 1, "b": ["x"]})
+        with self.assertRaisesRegex(tool.MergeError, "第 2 行的键 'a' 重复"):
+            tool.load("a: 1\na: 2\n")
+        merged = "base: &base {x: 1, y: 2}\nitem:\n  <<: *base\n  y: 3\n"
+        self.assertEqual(tool.load(merged), {"base": {"x": 1, "y": 2}, "item": {"x": 1, "y": 3}})
+        with self.assertRaises(tool.MergeError):
+            tool.load("a: [unclosed\n")
+
+    def test_body_digest_leaves_out_the_sources_section(self):
+        body = "proxy-providers:\n  a:\n    url: x\n  # 备注\n\nproxy-groups: []\nrules: []\n"
+        sources, core = tool.split_core(body)
+        self.assertEqual(sources, "proxy-providers:\n  a:\n    url: x\n  # 备注\n")
+        self.assertEqual(sources + "\n" + core, body)
+        self.assertEqual(core, "proxy-groups: []\nrules: []\n")
+        self.assertEqual(tool.split_core("proxy-providers: {}\n"), ("proxy-providers: {}\n", ""))
+        core = "proxy-groups: []\n__flclashMerge:\n  extra-rules: []\n"
+        head, blank = tool.split_marker(core + "  body: ''\n")
+        self.assertEqual((head, blank), (core, "''"))
+        digest = tool.text_digest(core)
+        self.assertEqual(tool.split_marker(core + "  body: " + digest + "\n"), (core, digest))
+        self.assertNotEqual(tool.text_digest(core.replace("[]", "[x]", 1)), digest)
+        # 旧版标记没有这一行；这一行不在文件末尾时也不采信。
+        self.assertEqual(tool.split_marker(core), (None, None))
+        self.assertEqual(tool.split_marker(core + "  body: " + digest + "\n\n"), (None, None))
+        self.assertEqual(tool.split_marker(core + "  body: " + digest), (None, None))
+
+    def test_render_explains_node_and_header_problems(self):
+        with mock.patch.object(tool.subprocess, "run", side_effect=OSError("node")):
+            with self.assertRaisesRegex(tool.MergeError, "无法启动 Node.js"):
+                tool.render({})
+        with mock.patch.object(tool.subprocess, "run", side_effect=TypeError("date")):
+            with self.assertRaisesRegex(tool.MergeError, "未加引号的日期"):
+                tool.render({})
+        with mock.patch.object(tool.subprocess, "run", return_value=mock.Mock(returncode=1)):
+            with self.assertRaisesRegex(tool.MergeError, "覆写脚本没有正常运行"):
+                tool.render({})
+        rejected = mock.Mock(returncode=0, stdout=json.dumps(
+            {"__flclashRules": {"applied": False}, "rules": ["MATCH,REJECT"]}).encode("utf8"))
+        with mock.patch.object(tool.subprocess, "run", return_value=rejected):
+            with self.assertRaisesRegex(tool.MergeError, "多订阅校验"):
+                tool.render({})
+
+
+if __name__ == "__main__":
+    unittest.main()

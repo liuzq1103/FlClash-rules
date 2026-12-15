@@ -4,10 +4,14 @@
 /output/
 /providers/
 /private/
-/Merge.yaml
+[Mm]erge.yaml
+[Mm]erge.yml
 base.yaml
 *.local.yaml
 secrets.yaml
+*.db
+*.sqlite
+*.sqlite3
 /.worktrees/
 /订阅来源/
 /FlClash/

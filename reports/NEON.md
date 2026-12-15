@@ -4,7 +4,7 @@
 > 验证时间：2026-12-13
 > 验证对象：`.worktrees/multisub` 分支 `feat/multisub-astra`，整合提交 `c536af6`
 > 对比基线：`v1.1.1-pre-cleanup`（`e400378`）
-> 内核与工具：`Mihomo Meta v1.19.34`（`D:\Desktop\技术\FlClash\local\tools\mihomo.exe`）、`node v24.19.0`、`Python 3.9.7`
+> 内核与工具：`Mihomo Meta v1.19.34`（仓库内 `local/tools/mihomo.exe`）、`node v24.19.0`、`Python 3.9.7`
 > 安全边界：未访问网络、未读取任何私有订阅/凭据/客户端数据、内核测试仅使用 `127.0.0.1` 回环模拟、未修改或提交任何仓库既有文件。
 
 ---

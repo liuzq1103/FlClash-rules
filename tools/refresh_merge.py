@@ -8,9 +8,12 @@ Merge.yaml 分三段：
 工具只在本机读写 private/Merge.yaml，不联网。输出里不打印来源地址。
 
 文件末尾的 __flclashMerge 记录附加规则、脚本输出的指纹和分组规则段的指纹。分组规则段在上次生成之后
-被手改过时，工具停止并列出差异，--force 表示确认丢弃这些改动。
+被手改过时，工具停止并列出差异：手工加的规则、被删除或改动的脚本规则、被改动的分组、被调整的先后顺序，
+以及注释和格式上的改动。唯一的例外是重复的规则行，它们不携带新信息，重新生成时收敛为一条。
+--force 表示确认丢弃这些改动。
 """
 import argparse
+import difflib
 import hashlib
 import ipaddress
 import json
@@ -46,11 +49,22 @@ IP_TYPES = {"IP-CIDR": 4, "IP-CIDR6": 6}
 # 附加规则只能指向使用者可以在界面上手选的业务组。指向内部子组会绕过手选，来源键改名后还会失效。
 EXTRA_TARGETS = ("Ai+", "学术访问", "大流量", "漏网之鱼")
 BUILTIN_TARGETS = ("DIRECT", "REJECT")
-NAME = re.compile(r"[\w.\-]+", re.UNICODE)  # 域名：字母、数字、点、连字符、下划线
-# 错误信息里可能带着使用者误粘贴进规则的地址或令牌，打印前换掉。
+# 域名只用 ASCII：每一段以字母、数字或下划线开头和结尾，可以只有一段（如 google）。
+# 内核按 Punycode 匹配主机名，国际化域名要写成 xn--… 的形式。
+LABEL = r"[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?"
+NAME = re.compile(r"(?:%s\.)*%s" % (LABEL, LABEL), re.IGNORECASE | re.ASCII)
+# 错误信息里可能带着使用者误粘贴进规则的地址或口令，打印前换掉。
 SECRET = re.compile(
-    r"https?://\S+|[?&]\w*(?:token|key|auth|secret|uuid|password)\w*=[^\s&,]+"
-    r"|(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{24,}", re.IGNORECASE)
+    r"[a-z][a-z0-9+.-]*://\S+"  # 带协议头的地址，不限于 http
+    r"|\S+@\S+"  # 账号@主机
+    r"|[?&]?\w*(?:token|key|auth|secret|uuid|passw\w*|pwd)\w*=[^\s&,\"']*"
+    r"|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+    # 不带协议头的主机名加路径，如订阅地址去掉协议头之后的样子
+    r"|\b(?=[a-z0-9-]*[a-z])(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?/\S*"
+    r"|[a-z0-9]{24,}",  # 很长的字母数字串，多半是令牌
+    re.IGNORECASE | re.ASCII)
+# 像一条规则的文本：大写的类型加一到三个不带空白的字段。不像规则的文本多半是误粘贴的地址或口令。
+RULE_SHAPE = re.compile(r"[A-Z][A-Z0-9-]*(?:,[^\s,]*){1,3}")
 RENDER = """
   const fs = require("node:fs");
   const vm = require("node:vm");
@@ -73,22 +87,31 @@ class Dumper(yaml.SafeDumper):
 
 
 class Loader(yaml.SafeLoader):
-    """拒绝重复的映射键。YAML 默认让后一个覆盖前一个，会悄悄丢掉使用者写的内容。"""
+    """拒绝重复的映射键和重复的 << 合并键。YAML 默认让后一个覆盖前一个，会悄悄丢掉使用者写的内容。"""
 
 
 def construct_mapping(loader, node, deep=False):
-    seen = set()
+    merges = [key.start_mark.line + 1 for key, _ in node.value if key.tag == "tag:yaml.org,2002:merge"]
+    if len(merges) > 1:
+        raise MergeError(f"第 {merges[-1]} 行所在的映射有 {len(merges)} 个 << 合并键，后一个会覆盖前一个；"
+                         "要合并多个锚点请写成 <<: [*a, *b]")
+    seen = {}  # 键 -> [类型, 首次出现的行号, 出现次数, 首次出现时的键]
     for key_node, _ in node.value:
         if key_node.tag == "tag:yaml.org,2002:merge":
-            continue  # << 合并键交给默认实现展开
-        key = loader.construct_object(key_node, deep=deep)
+            continue  # 单个 << 合并键交给默认实现展开
+        line = key_node.start_mark.line + 1
+        key = loader.construct_object(key_node, deep=True)
         try:
-            duplicate = key in seen
-            seen.add(key)
-        except TypeError:  # 不可哈希的键交给默认实现报错
-            duplicate = False
-        if duplicate:
-            raise MergeError(f"第 {key_node.start_mark.line + 1} 行的键 {key!r} 重复，后一个会覆盖前一个")
+            first = seen.setdefault(key, [type(key), line, 0, key])
+        except TypeError:  # 列表、映射这类键没法查重，默认实现同样会拒绝
+            raise MergeError(f"第 {line} 行的键不是一个简单的值") from None
+        first[2] += 1
+        if first[0] is not type(key):
+            # 例如 1 与 true：写法不同，读进来却是同一个键，后者照样会覆盖前者。
+            raise MergeError(f"第 {line} 行的键 {key!r} 与第 {first[1]} 行的键 {first[3]!r} 读进来是同一个键，"
+                             "后一个会覆盖前一个")
+        if first[2] > 1:
+            raise MergeError(f"第 {line} 行的键 {key!r} 重复，后一个会覆盖前一个")
     return yaml.constructor.SafeConstructor.construct_mapping(loader, node, deep)
 
 
@@ -102,6 +125,15 @@ def require(condition, message):
 
 def redact(message):
     return SECRET.sub("<已隐去>", str(message))
+
+
+def show(rule):
+    """错误信息里回显使用者写的规则。不像规则的字符串多半是误粘贴的地址或口令，只报告长度。"""
+    if not isinstance(rule, str):
+        return "一个不是字符串的值"
+    if RULE_SHAPE.fullmatch(rule):
+        return repr(rule)
+    return f"一条 {len(rule)} 个字符、不像规则的文本（原文未回显）"
 
 
 def unparsed(error):
@@ -151,11 +183,14 @@ def details(kind, value, target, no_resolve):
         except ValueError:
             return None
         return None if network.version != IP_TYPES[kind] else (kind, network, target, no_resolve, network)
-    if no_resolve or not value or any(char.isspace() for char in value):
+    if no_resolve or not value:
         return None
     if kind == "DOMAIN-KEYWORD":
-        return kind, value.lower(), target, no_resolve, None
-    if kind in ("DOMAIN", "DOMAIN-SUFFIX") and NAME.fullmatch(value) and value[0] != "." and value[-1] != ".":
+        # 主机名只有可打印的 ASCII：夹着空格或不可见字符的关键字永远匹配不到。
+        if all(33 <= ord(char) < 127 for char in value):
+            return kind, value.lower(), target, no_resolve, None
+        return None
+    if kind in ("DOMAIN", "DOMAIN-SUFFIX") and NAME.fullmatch(value):
         return kind, value.lower(), target, no_resolve, None
     return None
 
@@ -185,42 +220,68 @@ def covers(earlier, later):
     return _rule_shadows(earlier[:2] + ("",), later[:2] + ("",))
 
 
-def parse_extra(extra):
-    """校验文件头的一条个人附加规则，返回与 parse 相同的元组。"""
-    require(isinstance(extra, str) and extra, "每条附加规则须是非空字符串")
+def reason(kind, value):
+    """附加规则的取值不合法时，说明具体原因。"""
+    if kind not in IP_TYPES:
+        if kind == "DOMAIN-KEYWORD":
+            return "关键字只能由可打印的 ASCII 字符组成，不能有空格或不可见字符"
+        return ("域名只能用 ASCII 字母、数字、点、连字符和下划线，每段以字母、数字或下划线开头和结尾，"
+                "不能有空段；中文域名请写成 Punycode（xn--…）")
+    if "/" not in value:
+        return "IP 规则须带掩码，如 203.0.113.0/24"
+    try:
+        ipaddress.ip_network(value, strict=False)
+    except ValueError:
+        return "网段无法识别"
+    return "IP-CIDR 须用 IPv4 网段，IP-CIDR6 须用 IPv6 网段"
+
+
+def normalize(parsed):
+    """把校验过的规则写成一行文本：域名统一小写，网段写成网络地址。"""
+    kind, value, target, no_resolve, network = parsed
+    return ",".join((kind, str(network) if network is not None else value, target)) + (
+        ",no-resolve" if no_resolve else "")
+
+
+def parse_extra(extra, number):
+    """校验文件头的一条个人附加规则，返回 (与 parse 相同的元组, 规范化后的规则文本)。"""
+    require(isinstance(extra, str) and extra, f"第 {number} 条附加规则须是非空字符串")
+    shown = show(extra)
     parts = extra.split(",")
     no_resolve = parts[-1] == "no-resolve"
     if no_resolve:
         parts = parts[:-1]
-    require(len(parts) == 3 and all(parts), f"无法识别的规则，应写成「类型,值,目标」：{extra!r}")
+    require(len(parts) == 3 and all(parts), f"第 {number} 条附加规则无法识别，应写成「类型,值,目标」：{shown}")
     kind, value, target = parts
-    require(kind in EXTRA_TYPES, f"类型须为 DOMAIN、DOMAIN-SUFFIX、DOMAIN-KEYWORD、IP-CIDR 或 IP-CIDR6：{extra!r}")
-    require(not no_resolve or kind in IP_TYPES, f"只有 IP 规则可以带 no-resolve：{extra!r}")
+    require(kind in EXTRA_TYPES, f"第 {number} 条附加规则的类型须为 DOMAIN、DOMAIN-SUFFIX、DOMAIN-KEYWORD、"
+            f"IP-CIDR 或 IP-CIDR6：{shown}")
+    require(not no_resolve or kind in IP_TYPES,
+            f"第 {number} 条附加规则里只有 IP 规则可以带 no-resolve：{shown}")
     require(target in EXTRA_TARGETS or target in BUILTIN_TARGETS,
-            "目标须为 " + "、".join(EXTRA_TARGETS) + "、DIRECT 或 REJECT：" + repr(extra))
+            f"第 {number} 条附加规则的目标须为 " + "、".join(EXTRA_TARGETS) + "、DIRECT 或 REJECT：" + shown)
     parsed = details(kind, value, target, no_resolve)
-    require(parsed is not None,
-            f"域名或网段不合法。域名只含字母、数字、点、连字符和下划线，IP 规则须带掩码：{extra!r}")
-    return parsed
+    if parsed is None:
+        raise MergeError(f"第 {number} 条附加规则的取值不合法，{reason(kind, value)}：{shown}")
+    return parsed, normalize(parsed)
 
 
 def read_extras(config, compiled):
-    """校验文件头的个人附加规则，返回规则列表。"""
+    """校验文件头的个人附加规则，返回规范化后的规则列表。"""
     extras = config.get(EXTRA_KEY)
     extras = [] if extras is None else extras
     require(isinstance(extras, list), f"{EXTRA_KEY} 必须是列表")
     script = [(rule, parse(rule)) for rule in compiled[RULES_KEY]]
     seen, checked = set(), []
-    for extra in extras:
-        mine = parse_extra(extra)
+    for number, extra in enumerate(extras, 1):
+        mine, rule = parse_extra(extra, number)
         condition = mine[:2] + (mine[3],)
-        require(condition not in seen, f"附加规则的条件重复：{extra!r}")
+        require(condition not in seen, f"第 {number} 条附加规则的条件重复：{rule}")
         seen.add(condition)
         # 附加规则排在全部脚本规则之后，前面任何一条覆盖它的规则都会让它永远不生效。
-        for rule, earlier in script + checked:
-            require(not covers(earlier, mine), f"附加规则已被 {rule} 覆盖，不会生效：{extra!r}")
-        checked.append((extra, mine))
-    return [extra for extra, _ in checked]
+        for text, earlier in script + checked:
+            require(not covers(earlier, mine), f"第 {number} 条附加规则已被 {text} 覆盖，不会生效：{rule}")
+        checked.append((rule, mine))
+    return [rule for rule, _ in checked]
 
 
 def layout(text):
@@ -270,11 +331,65 @@ def split_core(body):
 
 
 def split_marker(core):
-    """把来源段之后的部分分成 (__flclashMerge.body 这一行之前的部分, 这一行的取值)。没有这一行时都返回 None。"""
-    head, separator, value = core.rpartition("\n  body: ")
-    if not separator or not re.fullmatch(r"[^\n]+\n", value):
+    """把来源段之后的部分分成 (__flclashMerge.body 这一行之前的部分, 这一行的取值)。
+
+    末尾多出来的空行和空白不算改动。没有这一行，或这一行后面还有别的内容时都返回 None。
+    """
+    head, separator, value = core.rstrip("\n \t").rpartition("\n  body: ")
+    if not separator or not re.fullmatch(r"[^\n]+", value):
         return None, None
-    return head + "\n", value.strip()
+    return head + "\n", value
+
+
+def with_extras(rules, extras):
+    """附加规则排在全部脚本规则之后、末条 MATCH 之前。"""
+    return rules[:-1] + list(extras) + rules[-1:]
+
+
+def compose(compiled, extras, digest, sources_line, url_lines):
+    """按脚本输出写出文件体，返回 (来源段, 分组规则段, 标记)。来源地址先写成占位值，再逐行换回原行。"""
+    marker = {"extra-rules": extras, "script": digest, "body": ""}
+    body = yaml.dump(dict({key: compiled[key] for key in BODY_KEYS}, **{RULES_KEY: with_extras(compiled[RULES_KEY], extras)}),
+                     Dumper=Dumper, allow_unicode=True, sort_keys=False, width=4096)
+    require(body.startswith(PROVIDERS_KEY + ":\n"), "生成结果的文件体没有以 proxy-providers: 开头")
+    body = sources_line + "\n" + body[len(PROVIDERS_KEY) + 2:]  # 保留这一行原有的行尾注释
+    for index, line in enumerate(url_lines, 1):
+        body, count = re.subn(r"(?m)^ {4}url: " + re.escape(PLACEHOLDER.format(n=index)) + r"[ \t]*$",
+                              lambda match: "    " + line.lstrip(" \t"), body)
+        require(count == 1, f"来源 {index} 的占位地址在生成结果中出现 {count} 次")
+    # 标记单独生成后接在末尾：它的 body 取值是前面分组和规则那一段的指纹，由调用方填入。
+    body += yaml.dump({MARKER_KEY: marker}, Dumper=Dumper, allow_unicode=True, sort_keys=False, width=4096)
+    sources, core = split_core(body)
+    head, blank = split_marker(core)
+    require(head and blank == "''", "生成结果的末尾不是 __flclashMerge")
+    return sources, head, marker
+
+
+def unmarked(head):
+    """去掉分组规则段末尾的 __flclashMerge 标记块。标记块记录的就是附加规则和指纹本身，不必逐字比对。"""
+    core, separator, _ = (head or "").partition("\n" + MARKER_KEY + ":\n")
+    return core + "\n" if separator else core
+
+
+def collapse(text):
+    """去掉与前面某一行完全相同的非空行。只有这样的差异时，文件体的内容其实没有变。"""
+    seen, kept = set(), []
+    for line in text.split("\n"):
+        if line.strip() and line in seen:
+            continue
+        seen.add(line)
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def changed_lines(before, after, limit=5):
+    """after 与 before 不同的行在 after 里的序号（从 0 起），最多列出前 limit 个。"""
+    numbers = []
+    matcher = difflib.SequenceMatcher(None, before.split("\n"), after.split("\n"), autojunk=False)
+    for tag, _, _, start, stop in matcher.get_opcodes():
+        if tag != "equal":
+            numbers.extend(range(start, max(start + 1, stop)))
+    return numbers[:limit]
 
 
 def build(text, force=False):
@@ -329,70 +444,83 @@ def build(text, force=False):
             "已停止以免覆盖。请从空分组和单条 MATCH,REJECT 的原始基座重新开始，确认可以覆盖时加 --force")
     previous = current.get(MARKER_KEY) if isinstance(current.get(MARKER_KEY), dict) else {}
     previous_extras = previous.get("extra-rules")
-    # 分组和规则这一段与上次生成时逐字相同，说明之后没有人手改，脚本、来源和策略怎么变都可以直接重新生成。
+    # 上次生成之后脚本、来源和策略都没有变化时，拿上次记录的附加规则照原样再写一遍，得到的就是上次落盘的分组规则段；
+    # 眼前的文件与它逐字相同，说明之后没有人手改。脚本变过之后对不上原样，只能靠指纹判断。
+    same_output = (marked and previous.get("script") == digest
+                   and isinstance(previous_extras, list) and all(isinstance(rule, str) for rule in previous_extras))
+    recorded = list(previous_extras) if same_output else []  # 上次落盘的附加规则
+    url_text = [lines[number] for number in url_lines.values()]
+    sources, fresh_core, marker = compose(compiled, extras, digest, lines[start], url_text)
+    previous_head = compose(compiled, recorded, digest, lines[start], url_text)[1] if same_output else None
     # 来源段不算在内：增删来源、改地址本来就是要写在文件体里由使用者维护的。
     _, core = split_core(body_text)
-    head, recorded = split_marker(core)
-    untouched = (bool(head) and isinstance(previous.get("body"), str)
-                 and previous["body"] == recorded == text_digest(head))
-    # 上次生成之后脚本、来源和策略都没有变化时，分组和规则与生成结果的任何差异都来自手工改动。
-    same_output = (marked and ("script" not in previous or previous["script"] == digest)
-                   and isinstance(previous_extras, list))
-    if marked:
-        # 文件头现在的附加规则和上次记录的附加规则都算已知：从文件头删掉一条后，它自然随重新生成消失。
-        baseline = list(dict.fromkeys(compiled[RULES_KEY] + (previous_extras if isinstance(previous_extras, list) else [])
-                                      + extras))
-    else:
-        baseline = ["MATCH,REJECT"]  # 没有标记的文件只认原始基座的占位末条
-    foreign, missing, edited, redundant = [], [], [], 0
+    head, recorded_digest = split_marker(core)
+    # 与上次落盘的逐字相同，说明之后没有人手改；与这次要写的逐字相同，说明重新生成不会改动任何东西。
+    # 脚本变过之后对不上原样，只能靠文件自己记录的指纹判断。
+    head_core, fresh_head, previous_body = unmarked(head), unmarked(fresh_core), unmarked(previous_head)
+    untouched = bool(head) and (
+        head_core in (fresh_head, previous_body) or isinstance(previous.get("body"), str)
+        and previous["body"] == recorded_digest == text_digest(head))
+    core_start = start + sources.count("\n") + 2  # 分组规则段首行的行号，从 1 起
+    foreign, missing, edited, redundant, reordered, where = [], [], [], 0, "", ""
     if not force and not (groups_fresh and rules_fresh) and not untouched:
         require(isinstance(rules_now, list) and all(isinstance(rule, str) for rule in rules_now),
                 "文件体的 rules 不是规则列表，不是本工具生成的结果，已停止以免覆盖。确认可以覆盖时加 --force")
-        # 基线里没有的规则是手工加的；基线里已有的规则重复出现时不携带新信息，重新生成时收敛为一条。
-        counts_now, counts_base = Counter(rules_now), Counter(baseline)
-        foreign = [rule for rule in dict.fromkeys(rules_now) if rule not in counts_base]
-        redundant = sum(counts_now[rule] - count for rule, count in counts_base.items()
-                        if counts_now[rule] > count)
+        if marked:
+            # 上次落盘的附加规则和文件头现在的附加规则都算已知：前者本来就在文件体里，后者这次才写进去。
+            known = set(compiled[RULES_KEY]) | set(recorded) | set(extras)
+        else:
+            known = {"MATCH,REJECT"}  # 没有标记的文件只认原始基座的占位末条
+        # 已知规则之外的规则是手工加的；已知规则重复出现时不携带新信息，重新生成时收敛为一条。
+        counts_now = Counter(rules_now)
+        foreign = [rule for rule in dict.fromkeys(rules_now) if rule not in known]
+        redundant = sum(count - 1 for rule, count in counts_now.items() if rule in known and count > 1)
         if same_output:
-            removed = Counter(baseline) - Counter(rules_now)
-            missing = [rule for rule in dict.fromkeys(baseline) if removed[rule]]
-            known = compiled[GROUPS_KEY]
-            listed = groups_now if isinstance(groups_now, list) else []
-            edited = sorted({str(group.get("name")) for group in known if group not in listed}
+            # 文件头这次新写的附加规则还没有落盘，不算被删除，也不能报成手工规则。
+            expected = with_extras(compiled[RULES_KEY], recorded)
+            missing = [rule for rule in expected if rule not in counts_now]
+            known_groups, listed = compiled[GROUPS_KEY], groups_now if isinstance(groups_now, list) else []
+            edited = sorted({str(group.get("name")) for group in known_groups if group not in listed}
                             | {str(group.get("name")) for group in listed
-                               if isinstance(group, dict) and group not in known}, key=str)
+                               if isinstance(group, dict) and group not in known_groups}, key=str)
+            if not edited and listed != known_groups:
+                reordered = "分组的顺序或数量"
+            # 先后也是生成结果的一部分：去重之后逐条对照，新加的附加规则按工具的写法排在末条 MATCH 之前。
+            reference = with_extras(compiled[RULES_KEY], recorded + [rule for rule in extras if rule not in recorded])
+            present = set(rules_now)
+            if not reordered and [rule for rule in dict.fromkeys(rules_now) if rule in known] != [
+                    rule for rule in reference if rule in present]:
+                reordered = "规则的先后顺序"
+            # 规则和分组都对得上之后，剩下的差别只可能是注释、空行或格式：重新生成会丢掉它们。
+            if head is not None and not (reordered or foreign or missing or edited) \
+                    and collapse(head_core) != collapse(previous_body):
+                where = "、".join(str(core_start + number)
+                                 for number in changed_lines(previous_body, head_core))
     require(force or not foreign, f"文件体有 {len(foreign)} 条工具无法复现的规则，已停止以免丢失。"
-            f"个人规则请写进文件头的 {EXTRA_KEY}，确认可以丢弃时加 --force 重试：\n  " + "\n  ".join(foreign))
+            f"个人规则请写进文件头的 {EXTRA_KEY}，确认可以丢弃时加 --force 重试：\n  "
+            + "\n  ".join(show(rule) for rule in foreign))
     require(force or not missing, f"文件体有 {len(missing)} 条规则在上次生成后被删除或改动，已停止。"
             "它们由脚本生成，确认可以恢复时加 --force 重试：\n  " + "\n  ".join(missing))
     require(force or not edited, f"文件体有 {len(edited)} 个分组与上次生成的不一致，像是手工改动，已停止以免丢失。"
             "分组只能由脚本生成，确认可以覆盖时加 --force 重试：" + "、".join(edited))
+    require(force or not reordered, f"文件体里{reordered}在上次生成之后被调整，已停止以免丢失。"
+            "先后决定哪条先命中，个人规则请写进文件头的 " + EXTRA_KEY + "，确认可以恢复时加 --force 重试")
+    require(force or not where, f"文件体在上次生成之后被手工改过，第 {where} 行与生成结果不同"
+            "（注释、空行或格式），已停止以免丢失。确认可以丢弃时加 --force 重试")
+    require(force or untouched or head is not None or not marked,
+            "文件末尾的 __flclashMerge 标记不完整：缺少 body 行，或它后面还有别的内容，"
+            "工具无法确认分组和规则有没有被手改。把标记恢复原样，或确认可以覆盖时加 --force 重试")
     require(force or untouched or same_output or not marked,
             "脚本、来源或策略在上次生成之后有变化，分组和规则也有手工改动，工具分不清哪些差异来自哪里。"
             "确认可以用脚本结果覆盖时加 --force 重试")
 
-    rules = compiled[RULES_KEY][:-1] + extras + [compiled[RULES_KEY][-1]]
-    marker = {"extra-rules": extras, "script": digest, "body": ""}
-    body = yaml.dump(dict({key: compiled[key] for key in BODY_KEYS}, **{RULES_KEY: rules}),
-                     Dumper=Dumper, allow_unicode=True, sort_keys=False, width=4096)
-    require(body.startswith(PROVIDERS_KEY + ":\n"), "生成结果的文件体没有以 proxy-providers: 开头")
-    body = lines[start] + "\n" + body[len(PROVIDERS_KEY) + 2:]  # 保留这一行原有的行尾注释
-    for index, number in enumerate(url_lines.values(), 1):
-        body, count = re.subn(r"(?m)^ {4}url: " + re.escape(PLACEHOLDER.format(n=index)) + r"[ \t]*$",
-                              lambda match: "    " + lines[number].lstrip(" \t"), body)
-        require(count == 1, f"来源 {index} 的占位地址在生成结果中出现 {count} 次")
-    # 标记单独生成后接在末尾：它的 body 取值是前面分组和规则那一段的指纹。
-    body += yaml.dump({MARKER_KEY: marker}, Dumper=Dumper, allow_unicode=True, sort_keys=False, width=4096)
-    sources, core = split_core(body)
-    head, blank = split_marker(core)
-    require(head and blank == "''", "生成结果的末尾不是 __flclashMerge")
-    marker["body"] = text_digest(head)
-    body = sources + "\n" + head + "  body: " + marker["body"] + "\n"
+    marker["body"] = text_digest(fresh_core)
+    body = sources + "\n" + fresh_core + "  body: " + marker["body"] + "\n"
     merged = header + body
     generated = len(compiled[RULES_KEY])
     for key, url in addresses.items():
         compiled[PROVIDERS_KEY][key]["url"] = url
-    compiled.update(rules=rules, **{MARKER_KEY: marker})
+    compiled.update(rules=with_extras(compiled[RULES_KEY], extras), **{MARKER_KEY: marker})
     require(load(merged) == compiled, "生成结果与脚本输出不一致")
     new_start, new_lines, new_urls = layout(merged)
     require(new_start == start and new_lines[new_start] == lines[start] and list(new_urls) == list(url_lines) and

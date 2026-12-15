@@ -4,7 +4,7 @@
 > 验证时间：2026-12-13
 > 验证对象：`.worktrees/multisub` 分支 `feat/multisub-astra`，整合提交 `99f63e1`
 > 对比基线：`v1.1.1-pre-cleanup`（`e400378`）
-> 内核与工具：`Mihomo Meta v1.19.34`（`D:\Desktop\技术\FlClash\local\tools\mihomo.exe`，隔离回环测试）、`node v24.19.0`、`Python 3.9.7`（`PYTHONUTF8=1`）
+> 内核与工具：`Mihomo Meta v1.19.34`（仓库内 `local/tools/mihomo.exe`，隔离回环测试）、`node v24.19.0`、`Python 3.9.7`（`PYTHONUTF8=1`）
 > 安全边界：未访问任何私有文件、真实订阅或真实节点；未访问网络；未操作客户端；未修改或提交仓库既有文件；仅新建本报告文件。
 
 ---

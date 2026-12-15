@@ -969,7 +969,7 @@ def render_override_script(rule_sets, template_path=TEMPLATE_PATH, multi_rules=N
 
 
 def build_server_policy(rule_sets):
-    """Build the non-secret policy fragment used by liuzq's server Mihomo.
+    """Build the non-secret policy fragment used by the server's user-level Mihomo.
 
     Four groups use the `subscription` proxy-provider directly; the others
     resolve nodes through those groups. The AI shape mirrors the

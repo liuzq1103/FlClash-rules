@@ -58,13 +58,18 @@ SECRET = re.compile(
     r"[a-z][a-z0-9+.-]*://\S+"  # 带协议头的地址，不限于 http
     r"|\S+@\S+"  # 账号@主机
     r"|[?&]?\w*(?:token|key|auth|secret|uuid|passw\w*|pwd)\w*=[^\s&,\"']*"
-    r"|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+    r"|\b[0-9a-z]{8}(?:-[0-9a-z]{4}){3}-[0-9a-z]{12}\b"  # UUID 的样子，不限于十六进制
     # 不带协议头的主机名加路径，如订阅地址去掉协议头之后的样子
     r"|\b(?=[a-z0-9-]*[a-z])(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?/\S*"
-    r"|[a-z0-9]{24,}",  # 很长的字母数字串，多半是令牌
+    r"|\b\d{1,3}(?:\.\d{1,3}){3}:\d+/[^\s,]*"  # IP 加端口加路径
+    r"|[a-z0-9_]{24,}",  # 很长的字母数字串，多半是令牌
     re.IGNORECASE | re.ASCII)
+# 用连字符或下划线分成几段、其中多数段字母数字混排的，多半是令牌，不是域名或单词。
+SEGMENTED = re.compile(r"\b[a-z0-9]{2,8}(?:[-_][a-z0-9]{2,8}){3,}\b", re.IGNORECASE | re.ASCII)
 # 像一条规则的文本：大写的类型加一到三个不带空白的字段。不像规则的文本多半是误粘贴的地址或口令。
 RULE_SHAPE = re.compile(r"[A-Z][A-Z0-9-]*(?:,[^\s,]*){1,3}")
+# 规则里只会有 ASCII 的域名、网段、关键字和分组名（含中文）。带 = @ ? 之类字符的多半是误粘贴的地址或口令，不回显。
+PLAIN = re.compile(r"[A-Za-z0-9_.+\-*/:,一-鿿]+")
 RENDER = """
   const fs = require("node:fs");
   const vm = require("node:vm");
@@ -124,14 +129,20 @@ def require(condition, message):
 
 
 def redact(message):
-    return SECRET.sub("<已隐去>", str(message))
+    def token(match):
+        parts = re.split(r"[-_]", match.group())
+        mixed = sum(any(char.isdigit() for char in part) and any(char.isalpha() for char in part)
+                    for part in parts)
+        return "<已隐去>" if mixed * 2 > len(parts) else match.group()
+
+    return SEGMENTED.sub(token, SECRET.sub("<已隐去>", str(message)))
 
 
 def show(rule):
     """错误信息里回显使用者写的规则。不像规则的字符串多半是误粘贴的地址或口令，只报告长度。"""
     if not isinstance(rule, str):
         return "一个不是字符串的值"
-    if RULE_SHAPE.fullmatch(rule):
+    if RULE_SHAPE.fullmatch(rule) and PLAIN.fullmatch(rule):
         return repr(rule)
     return f"一条 {len(rule)} 个字符、不像规则的文本（原文未回显）"
 
@@ -371,6 +382,41 @@ def unmarked(head):
     return core + "\n" if separator else core
 
 
+def regular(head, digest):
+    """分组规则段末尾的 __flclashMerge 标记块是不是工具落盘时的样子：只有工具写的键，没有夹注释，body 行只有指纹。
+    工具靠这个标记判断文件体有没有被手改，标记自己被改过时不能采信。
+
+    逐行核对写法而不是把读进来的值重新生成一遍：全由数字组成的指纹读进来是整数，重新生成就写不回原样。
+    """
+    if head is None or not re.fullmatch(r"[0-9a-f]{16}", digest or ""):
+        return False
+    _, separator, block = head.partition("\n" + MARKER_KEY + ":\n")
+    if not separator:
+        return False
+    try:
+        fields = load(MARKER_KEY + ":\n" + block).get(MARKER_KEY)
+        if not isinstance(fields, dict) or not set(fields) <= {"extra-rules", "script", "body"}:
+            return False
+        text = yaml.dump({MARKER_KEY: dict(fields, body="")}, Dumper=Dumper, allow_unicode=True,
+                         sort_keys=False, width=4096)
+    except (AttributeError, MergeError, yaml.YAMLError):
+        return False
+    ending = "  body: ''\n"
+    if text.endswith(ending) and text[:-len(ending)] == MARKER_KEY + ":\n" + block:
+        return True
+    lines = block.split("\n")[:-1]  # block 以换行结尾
+    if not lines or lines[0] not in ("  extra-rules: []", "  extra-rules:"):
+        return False
+    if lines[-1].startswith("  script:"):  # 旧版标记没有这一行
+        if not re.fullmatch(r"  script: [0-9a-f]{16}", lines.pop()):
+            return False
+    listed = fields.get("extra-rules")
+    if lines[0].endswith("[]"):
+        return len(lines) == 1 and listed == []
+    return (isinstance(listed, list) and len(listed) == len(lines) - 1
+            and all(isinstance(item, str) and line == "    - " + item for item, line in zip(listed, lines[1:])))
+
+
 def collapse(text):
     """去掉与前面某一行完全相同的非空行。只有这样的差异时，文件体的内容其实没有变。"""
     seen, kept = set(), []
@@ -390,6 +436,13 @@ def changed_lines(before, after, limit=5):
         if tag != "equal":
             numbers.extend(range(start, max(start + 1, stop)))
     return numbers[:limit]
+
+
+def sources_noise(lines, start, core_start, url_lines):
+    """来源段里工具不会保留的整行注释和空行所在的行号（从 1 起）。proxy-providers: 这一行和地址所在行不算。"""
+    kept = {start, *url_lines.values()}
+    return [number + 1 for number in range(start + 1, core_start - 1)
+            if number not in kept and (not lines[number].strip() or lines[number].lstrip().startswith("#"))]
 
 
 def build(text, force=False):
@@ -438,7 +491,8 @@ def build(text, force=False):
     marked = isinstance(applied, dict) and applied.get("applied") is True
     groups_now, rules_now = current.get(GROUPS_KEY), current.get(RULES_KEY)
     groups_fresh = groups_now in (None, [])
-    rules_fresh = not isinstance(rules_now, list) or rules_now in ([], ["MATCH,REJECT"])
+    # 把一条规则直接写在 rules: 后面而不是列表里，也是有人手写过，不能当作空基座。
+    rules_fresh = rules_now is None or rules_now in ([], ["MATCH,REJECT"])
     # 原始基座只有空分组和 MATCH,REJECT，可以直接生成。其余文件须有脚本或本工具留下的成功标记。
     require(force or groups_fresh or marked, "文件体里的分组没有成功的 __flclashRules 标记，不是本工具生成的，"
             "已停止以免覆盖。请从空分组和单条 MATCH,REJECT 的原始基座重新开始，确认可以覆盖时加 --force")
@@ -453,22 +507,24 @@ def build(text, force=False):
     sources, fresh_core, marker = compose(compiled, extras, digest, lines[start], url_text)
     previous_head = compose(compiled, recorded, digest, lines[start], url_text)[1] if same_output else None
     # 来源段不算在内：增删来源、改地址本来就是要写在文件体里由使用者维护的。
-    _, core = split_core(body_text)
+    old_sources, core = split_core(body_text)
     head, recorded_digest = split_marker(core)
-    # 与上次落盘的逐字相同，说明之后没有人手改；与这次要写的逐字相同，说明重新生成不会改动任何东西。
-    # 脚本变过之后对不上原样，只能靠文件自己记录的指纹判断。
+    # 与这次要写的逐字相同，说明重新生成不会改动任何东西；与上次落盘的逐字相同（标记里的 body 指纹对得上），
+    # 说明之后没有人手改。脚本变过之后对不上原样，只能靠文件自己记录的指纹判断。
     head_core, fresh_head, previous_body = unmarked(head), unmarked(fresh_core), unmarked(previous_head)
-    untouched = bool(head) and (
-        head_core in (fresh_head, previous_body) or isinstance(previous.get("body"), str)
-        and previous["body"] == recorded_digest == text_digest(head))
-    core_start = start + sources.count("\n") + 2  # 分组规则段首行的行号，从 1 起
+    intact = (head is not None and isinstance(previous.get("body"), str)
+              and previous["body"] == recorded_digest == text_digest(head))
+    untouched = bool(head) and regular(head, recorded_digest) and (head_core == fresh_head or intact)
+    core_start = start + old_sources.count("\n") + 2  # 分组规则段首行的行号，从 1 起，按文件里现在的行数计
     foreign, missing, edited, redundant, reordered, where = [], [], [], 0, "", ""
     if not force and not (groups_fresh and rules_fresh) and not untouched:
         require(isinstance(rules_now, list) and all(isinstance(rule, str) for rule in rules_now),
                 "文件体的 rules 不是规则列表，不是本工具生成的结果，已停止以免覆盖。确认可以覆盖时加 --force")
         if marked:
-            # 上次落盘的附加规则和文件头现在的附加规则都算已知：前者本来就在文件体里，后者这次才写进去。
-            known = set(compiled[RULES_KEY]) | set(recorded) | set(extras)
+            # 文件头现在的附加规则算已知：它们这次才写进去。上次落盘的附加规则只有文件体自那以后逐字没变时才认：
+            # 这时标记没有被手改，文件头删掉的附加规则在文件体里的那一行是工具写的，可以直接去掉。
+            # 文件体改过之后分不清那一行是谁写的，文件头又没有要求，按手工规则处理。
+            known = set(compiled[RULES_KEY]) | set(extras) | (set(recorded) if intact else set())
         else:
             known = {"MATCH,REJECT"}  # 没有标记的文件只认原始基座的占位末条
         # 已知规则之外的规则是手工加的；已知规则重复出现时不携带新信息，重新生成时收敛为一条。
@@ -476,8 +532,8 @@ def build(text, force=False):
         foreign = [rule for rule in dict.fromkeys(rules_now) if rule not in known]
         redundant = sum(count - 1 for rule, count in counts_now.items() if rule in known and count > 1)
         if same_output:
-            # 文件头这次新写的附加规则还没有落盘，不算被删除，也不能报成手工规则。
-            expected = with_extras(compiled[RULES_KEY], recorded)
+            # 文件头这次新写的附加规则还没有落盘，不算被删除，也不能报成手工规则；文件头已经删掉的同样不算。
+            expected = with_extras(compiled[RULES_KEY], [rule for rule in recorded if rule in extras])
             missing = [rule for rule in expected if rule not in counts_now]
             known_groups, listed = compiled[GROUPS_KEY], groups_now if isinstance(groups_now, list) else []
             edited = sorted({str(group.get("name")) for group in known_groups if group not in listed}
@@ -492,10 +548,16 @@ def build(text, force=False):
                     rule for rule in reference if rule in present]:
                 reordered = "规则的先后顺序"
             # 规则和分组都对得上之后，剩下的差别只可能是注释、空行或格式：重新生成会丢掉它们。
+            # 文件体去掉重复行之后与这次要写的相同就不算改过：重新生成只会并掉重复行。
             if head is not None and not (reordered or foreign or missing or edited) \
-                    and collapse(head_core) != collapse(previous_body):
+                    and collapse(head_core) not in (collapse(previous_body), collapse(fresh_head)):
                 where = "、".join(str(core_start + number)
                                  for number in changed_lines(previous_body, head_core))
+    # 来源段只保留地址所在行：生成之后又在里面加的整行注释和空行会丢掉，先停下来说明。
+    noisy = sources_noise(lines, start, core_start, url_lines) if marked else []
+    require(force or not noisy, "来源段的第 " + "、".join(str(number) for number in noisy)
+            + " 行是生成之后加进去的注释或空行，重新生成不会保留它们，已停止以免丢失。"
+            "说明请写在文件头，或确认丢弃时加 --force 重试")
     require(force or not foreign, f"文件体有 {len(foreign)} 条工具无法复现的规则，已停止以免丢失。"
             f"个人规则请写进文件头的 {EXTRA_KEY}，确认可以丢弃时加 --force 重试：\n  "
             + "\n  ".join(show(rule) for rule in foreign))
@@ -509,6 +571,9 @@ def build(text, force=False):
             "（注释、空行或格式），已停止以免丢失。确认可以丢弃时加 --force 重试")
     require(force or untouched or head is not None or not marked,
             "文件末尾的 __flclashMerge 标记不完整：缺少 body 行，或它后面还有别的内容，"
+            "工具无法确认分组和规则有没有被手改。把标记恢复原样，或确认可以覆盖时加 --force 重试")
+    require(force or untouched or not marked or regular(head, recorded_digest),
+            "文件末尾的 __flclashMerge 标记被改动过：多了注释或别的键，或者写法与工具落盘的不同，"
             "工具无法确认分组和规则有没有被手改。把标记恢复原样，或确认可以覆盖时加 --force 重试")
     require(force or untouched or same_output or not marked,
             "脚本、来源或策略在上次生成之后有变化，分组和规则也有手工改动，工具分不清哪些差异来自哪里。"

@@ -292,21 +292,45 @@ class RefreshMergeTests(unittest.TestCase):
         self.assert_stops(with_extras("[a, b]"), "第 1 条附加规则须是非空字符串")
 
     def test_redacts_addresses_in_errors(self):
+        # 带 ? 和 = 的文本不像规则，整条不回显。
         pasted = "IP-CIDR,https://sub.example.org/x?token=abc,DIRECT"
-        result = self.assert_stops(with_extras(pasted), "不合法")
-        self.assertIn("<已隐去>", result.stdout)
+        result = self.assert_stops(with_extras(pasted), "不像规则的文本（原文未回显）")
         for part in ("example.org", "token=abc"):
             self.assertNotIn(part, result.stdout + result.stderr)
+        for pasted, hidden in (("DOMAIN,foo,token=abc123def456", "abc123def456"),
+                               ("DOMAIN,foo,code=mySecretValue99", "mySecretValue99"),
+                               ("DOMAIN,admin:user@host.example,Nope", "user@host.example")):
+            with self.subTest(pasted=pasted[:12]):
+                result = self.assert_stops(with_extras(pasted), "不像规则的文本（原文未回显）")
+                self.assertNotIn(hidden, result.stdout + result.stderr)
+        # 像规则的文本回显，但其中的地址和令牌换成 <已隐去>：不带协议头的订阅路径、IP 加端口加路径、
+        # 很长的数字串、分段写的令牌和 UUID 的样子。隐去的范围一直延伸到空白，后面的目标字段不单独保留。
+        for pasted, hidden in (("DOMAIN,sub.example.net/api/v1/client/subscribe,Nope", "sub.example.net"),
+                               ("DOMAIN,203.0.113.10:8443/sub/abc123,Nope", "203.0.113.10"),
+                               ("DOMAIN,12345678901234567890123456789012,Nope", "1234567890123"),
+                               ("DOMAIN,abcdefghijklmnopqrstuvwxyzabcdef,Nope", "abcdefghijklmnopqrst"),
+                               ("DOMAIN,ghp_123456_abcdef_789012_ghijkl,Nope", "ghp_123456"),
+                               ("DOMAIN,ab12-cd34-ef56-gh78-ij90,Nope", "cd34-ef56"),
+                               ("DOMAIN,6ba7b810-9dad-11d1-80b4-00c04fd430c8,Nope", "9dad-11d1")):
+            with self.subTest(pasted=pasted[:16]):
+                result = self.assert_stops(with_extras(pasted), "第 1 条附加规则")
+                self.assertIn("'DOMAIN,<已隐去>", result.stdout)
+                self.assertNotIn(hidden, result.stdout + result.stderr)
+        # 普通的网段和域名照常回显，便于对照修改。
+        result = self.assert_stops(with_extras("IP-CIDR,203.0.113.5,DIRECT"), "IP 规则须带掩码")
+        self.assertIn("'IP-CIDR,203.0.113.5,DIRECT'", result.stdout)
+        result = self.assert_stops(with_extras("DOMAIN-SUFFIX,Example.ORG,Nope"), "目标须为")
+        self.assertIn("'DOMAIN-SUFFIX,Example.ORG,Nope'", result.stdout)
 
     def test_does_not_echo_unparsed_text(self):
-        # 不像规则的文本多半是误粘贴的地址或口令：只报告长度。像规则的文本回显，但隐去其中的令牌。
+        # 不像规则的文本多半是误粘贴的地址或口令：只报告长度。像规则的文本回显，但隐去其中的地址和令牌。
         for pasted in (TROJAN, "sub.example.net/api/v1/client/subscribe",
                        "https://sub.example.org/x", "node.example.net:443"):
             with self.subTest(pasted=pasted[:8]):
                 result = self.assert_stops(with_extras(pasted), "不像规则的文本（原文未回显）")
                 self.assertNotIn("example", result.stdout + result.stderr)
         result = self.assert_stops(with_extras("DOMAIN,foo,token=abc123def456"), "目标须为")
-        self.assertIn("'DOMAIN,foo,<已隐去>'", result.stdout)
+        self.assertIn("不像规则的文本（原文未回显）", result.stdout)
         self.assertNotIn("abc123def456", result.stdout + result.stderr)
         # 文件体里手写的不像规则的条目同样不回显。
         generated = self.generate()
@@ -346,15 +370,20 @@ class RefreshMergeTests(unittest.TestCase):
         for text, message in ((handwritten, "1 条工具无法复现的规则"),
                               (disguised, "1 条工具无法复现的规则"),
                               (BASE.replace("proxy-groups: []\n", "proxy-groups:\n" + HAND_GROUP),
-                               "没有成功的 __flclashRules 标记")):
+                               "没有成功的 __flclashRules 标记"),
+                              # 把一条规则直接写在 rules: 后面，或者写成一个映射，同样不是空基座。
+                              (BASE.replace("rules:\n  - MATCH,REJECT\n", 'rules: "DOMAIN,example.net,DIRECT"\n'),
+                               "rules 不是规则列表"),
+                              (BASE.replace("rules:\n  - MATCH,REJECT\n", "rules:\n  keep: example.net\n"),
+                               "rules 不是规则列表")):
             with self.subTest(message=message):
                 self.assert_stops(text, message)
                 result = self.run_tool("--force")
                 self.assertEqual(result.returncode, 0, result.stdout)
                 self.assertEqual(self.text(), expected)
-        # 去掉手工内容后就是原始基座，可以直接生成。
-        self.write()
-        self.assertEqual(self.run_tool().returncode, 0)
+        # 去掉手工内容后就是原始基座，可以直接生成；没有写 rules: 的基座也一样。
+        for base in (BASE, BASE.replace("rules:\n  - MATCH,REJECT\n", "")):
+            self.assertEqual(self.generate(base), expected)
 
     def test_refuses_edited_groups_and_deleted_rules(self):
         generated = self.generate(with_extras(BANK))
@@ -447,9 +476,111 @@ class RefreshMergeTests(unittest.TestCase):
         self.write(both)
         self.assertEqual(self.run_tool().returncode, 0)
         self.assertEqual(self.text(), expected)
+        # 手抄进文件体的同时还多出一行重复的脚本规则：文件体去掉重复行之后就是这次要写的内容，不算手工改动。
+        pasted = add_extras(generated, BANK).replace("  - " + FINAL, "  - " + BANK + "\n  - " + FINAL, 1)
+        self.write(pasted.replace(line, line + "\n" + line))
+        result = self.run_tool()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("清理了 1 条重复规则", result.stdout)
+        self.assertEqual(self.text(), self.generate(add_extras(generated, BANK)))
         # 写错了位置则算调换顺序。
         self.assert_stops(add_extras(generated, BANK, GOOGLE).replace(
             "  - " + FINAL, "  - " + GOOGLE + "\n  - " + BANK + "\n  - " + FINAL, 1), "规则的先后顺序")
+
+    def test_header_and_body_changed_together(self):
+        plain = self.generate()
+        generated = self.generate(with_extras(BANK))
+        header, rest = generated.split(SPLIT, 1)
+        body, block = rest.split(tool.MARKER_KEY + ":\n", 1)
+        block = tool.MARKER_KEY + ":\n" + block
+        line = "  - " + BANK + "\n"
+        self.assertEqual(body.count(line), 1)
+        self.assertIn("    - " + BANK + "\n", block)
+        # 文件头删掉（或改掉）附加规则，文件体里对应的那一行也一并删掉（或改掉）：两处一致，不需要 --force。
+        cases = ((header.replace("x-flclash-extra-rules:\n" + line, ""), "", plain),
+                 (header.replace(BANK, GOOGLE), "  - " + GOOGLE + "\n", self.generate(with_extras(GOOGLE))))
+        for head_text, rule_line, expected in cases:
+            with self.subTest(header=head_text[-30:]):
+                self.write(head_text + SPLIT + body.replace(line, rule_line, 1) + block)
+                result = self.run_tool()
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(self.text(), expected)
+                self.assertEqual(self.run_tool("--check").returncode, 0)
+        # 只删文件体里的那一行、文件头还留着：算被删除的规则，停下。
+        self.assert_stops(header + SPLIT + body.replace(line, "", 1) + block,
+                          "1 条规则在上次生成后被删除或改动")
+        # 文件头删掉之后文件体又被改过（这里多了一行注释）：那一行分不清是谁写的，按手工规则处理。
+        stale = header.replace("x-flclash-extra-rules:\n" + line, "") + SPLIT + body.replace(
+            "  - " + FINAL, "  # 备注\n  - " + FINAL, 1) + block
+        result = self.assert_stops(stale, "1 条工具无法复现的规则")
+        self.assertIn("'" + BANK + "'", result.stdout)
+        result = self.run_tool("--force")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.text(), plain)
+
+    def test_stops_for_edited_marker_block(self):
+        generated = self.generate(with_extras(BANK))
+        script = re.search(r"(?m)^  script: ([0-9a-f]{16})$", generated)
+        self.assertIsNotNone(script)
+        # 标记记录的是附加规则和指纹，工具靠它判断文件体有没有被手改：夹了注释、多了键或换了写法都不采信。
+        edited = [re.sub(r"(?m)^(  body: [0-9a-f]{16})$", r"\1 # 备注", generated),  # body 行尾加注释
+                  generated.replace("  script:", "  # 备注\n  script:", 1),  # 标记块里加注释
+                  generated.replace(script.group(), script.group() + "\n  note: x", 1),  # 多出一个键
+                  generated.replace("__flclashMerge:\n  extra-rules:\n    - ",
+                                    "__flclashMerge:\n  extra-rules:\n  - ", 1)]  # 换了缩进
+        for text in edited:
+            with self.subTest(lines=len(text.split("\n"))):
+                self.assertEqual(yaml.safe_load(text)["rules"], yaml.safe_load(generated)["rules"])
+                self.assert_stops(text, "__flclashMerge 标记被改动过", "--check")
+                self.assert_stops(text, "__flclashMerge 标记被改动过")
+                result = self.run_tool("--force")
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(self.text(), generated)
+        # 把一条规则写进标记的 extra-rules、同时写进文件体，文件头却没有要求：标记和文件体都对不上上次落盘的样子，
+        # 这一行按手工规则处理，不能悄悄删掉。
+        plain = self.generate()
+        forged = "DOMAIN-SUFFIX,example.org,DIRECT"
+        forged_text = plain.replace("  extra-rules: []\n", "  extra-rules:\n    - " + forged + "\n", 1).replace(
+            "  - " + FINAL, "  - " + forged + "\n  - " + FINAL, 1)
+        result = self.assert_stops(forged_text, "1 条工具无法复现的规则")
+        self.assertIn("'" + forged + "'", result.stdout)
+        result = self.run_tool("--force")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.text(), plain)
+
+    def test_stops_for_comments_added_to_the_sources_section(self):
+        generated = self.generate()
+        # 来源段只保留地址所在行：生成之后又在里面加的整行注释和空行会丢掉，先停下并指出行号。
+        for text, note in ((generated.replace("  gw1:\n", "  # 主线路\n  gw1:\n", 1), "# 主线路"),
+                           (generated.replace("  gw2:\n", "\n  gw2:\n", 1), "\n  gw2:"),
+                           (generated.replace("\nproxy-groups:\n", "\n# 说明\nproxy-groups:\n", 1), "# 说明")):
+            line = text[:text.index(note)].count("\n") + 1
+            self.assert_stops(text, f"来源段的第 {line} 行", "--check")
+            self.assert_stops(text, "重新生成不会保留它们")
+            result = self.run_tool("--force")
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertEqual(self.text(), generated)
+        # 还没有生成过的基座由使用者手写，来源段的注释和空行照常被整理掉。
+        base = BASE.replace("  gw2:\n", "  # 备用\n  gw2:\n", 1).replace("  nano:\n", "\n  nano:\n", 1)
+        self.assertEqual(self.generate(base), generated)
+        # 地址所在行的行尾注释和 proxy-providers: 行的行尾注释保留，不算。
+        self.assertEqual(self.run_tool("--check").returncode, 0)
+
+    def test_line_numbers_follow_the_file(self):
+        generated = self.generate()
+        # 来源段里的一行 flow 写法落盘时展开成两行：报行号要按文件里现在的行数算。
+        block = "    override:\n      additional-prefix: '[nano] '\n"
+        self.assertEqual(generated.count(block), 1)
+        shorter = generated.replace(block, "    override: {additional-prefix: '[nano] '}\n", 1)
+        self.assertEqual(len(shorter.split("\n")), len(generated.split("\n")) - 1)
+        noted = shorter.replace("\nrules:\n", "\nrules:\n  # 我的备注\n", 1)
+        line = noted[:noted.index("# 我的备注")].count("\n") + 1
+        self.assert_stops(noted, f"第 {line} 行与生成结果不同", "--check")
+        result = self.assert_stops(noted, f"第 {line} 行与生成结果不同")
+        self.assertNotIn(f"第 {line + 1} 行", result.stdout)
+        result = self.run_tool("--force")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.text(), generated)
 
     def test_rules_that_are_not_a_list_need_force(self):
         generated = self.generate()
@@ -660,7 +791,8 @@ class RefreshMergeUnitTests(unittest.TestCase):
         self.assertIn("<已隐去>", tool.redact(long_key))
         for plain in ("DOMAIN-SUFFIX,example.com,Ai+", "x-flclash-extra-rules", "IP-CIDR,10.1.2.0/24,REJECT",
                       "IP-CIDR6,2001:db8::/32,大流量", "来源 gw1 的 url 须单独写成一行：url: 地址",
-                      "DOMAIN-SUFFIX,sea-ad-single-cell-profiling.s3.amazonaws.com,DIRECT,no-resolve"):
+                      "DOMAIN-SUFFIX,sea-ad-single-cell-profiling.s3.amazonaws.com,DIRECT,no-resolve",
+                      "来源 s3-ap-northeast-1 的地址行", "DOMAIN-SUFFIX,x-flclash-extra-rules,DIRECT"):
             with self.subTest(plain=plain):
                 self.assertEqual(tool.redact(plain), plain)
         # 其他协议的地址、账号、不带协议头的订阅路径、UUID 和很长的字母数字串同样隐去。
@@ -670,21 +802,59 @@ class RefreshMergeUnitTests(unittest.TestCase):
                      "DOMAIN,foo,token=abc123def456", "DOMAIN,foo,key=abc123def456,Nope",
                      "DOMAIN,12345678901234567890123456789012,Nope", "DOMAIN,abcdefghijklmnopqrstuvwx,Nope",
                      "sub.example.net/api/v1/client/subscribe", "airport.example.io/s/AbCdEf123456",
-                     "DOMAIN,6ba7b810-9dad-11d1-80b4-00c04fd430c8,DIRECT", "account@203.0.113.5:443"):
+                     "DOMAIN,6ba7b810-9dad-11d1-80b4-00c04fd430c8,DIRECT", "account@203.0.113.5:443",
+                     # IP 加端口加路径，以及用连字符或下划线分段的长令牌
+                     "DOMAIN,203.0.113.10:8443/sub/abc123,Nope", "DOMAIN,ghp_123456_abcdef_789012_ghijkl,Nope",
+                     "DOMAIN,ab12-cd34-ef56-gh78-ij90,Nope"):
             with self.subTest(text=text[:14]):
                 redacted = tool.redact(text)
                 self.assertIn("<已隐去>", redacted)
-                for part in leak:
+                for part in leak + ("8443/sub/abc123", "ghijkl", "gh78"):
                     self.assertNotIn(part, redacted)
 
     def test_show_echoes_only_rule_shaped_text(self):
         self.assertEqual(tool.show("DOMAIN-SUFFIX,example.com,Nope"), "'DOMAIN-SUFFIX,example.com,Nope'")
         self.assertEqual(tool.show("MATCH,漏网之鱼"), "'MATCH,漏网之鱼'")
+        self.assertEqual(tool.show("IP-CIDR,203.0.113.10:8443/sub/abc123,DIRECT"),
+                         "'IP-CIDR,203.0.113.10:8443/sub/abc123,DIRECT'")  # 回显由调用方再隐去
         for pasted in (TROJAN, "sub.example.net/api/v1/client/subscribe",
-                       "DOMAIN,example.com,DIRECT extra", ["a", "b"], 12):
+                       "DOMAIN,example.com,DIRECT extra", ["a", "b"], 12,
+                       # 规则形状的文本带 = ? @ 之类的字符，多半是地址或口令
+                       "DOMAIN,foo,code=mySecretValue99", "DOMAIN,foo,a?b=c,Nope", "DOMAIN,admin:user@host.example,Nope"):
             with self.subTest(pasted=pasted):
                 self.assertNotIn("example", tool.show(pasted))
+                self.assertNotIn("Secret", tool.show(pasted))
         self.assertIn("12 个字符", tool.show("a" * 12))
+
+    def test_regular_marker_block(self):
+        digest = tool.text_digest("x")
+        core = "proxy-groups: []\nrules: []\n"
+        block = "__flclashMerge:\n  extra-rules:\n    - DOMAIN,a.com,DIRECT\n  script: " + digest + "\n"
+        tail = "  body: " + digest + "\n"
+        self.assertTrue(tool.regular(*tool.split_marker(core + block + tail)))
+        # 旧版标记没有 script 一行，同样是工具写的。
+        self.assertTrue(tool.regular(*tool.split_marker(
+            core + "__flclashMerge:\n  extra-rules: []\n" + tail)))
+        # 全由数字组成的指纹读进来是整数，重新生成写不回原样：逐行核对仍然认它。
+        self.assertTrue(tool.regular(*tool.split_marker(
+            core + block.replace(digest, "0" * 16) + tail)))
+        for text in (core + block + "  body: " + digest + " # 备注\n",
+                     core + block.replace("  script:", "  # 备注\n  script:") + tail,
+                     core + block.replace("    - DOMAIN", "  - DOMAIN") + tail,
+                     core + block + "  note: x\n" + tail,
+                     core + "__flclashMerge:\n  extra-rules: !!str []\n  script: " + digest + "\n" + tail,
+                     core + "__flclashMerge: # 备注\n  extra-rules: []\n" + tail):
+            with self.subTest(text=text[-46:]):
+                self.assertFalse(tool.regular(*tool.split_marker(text)))
+        self.assertFalse(tool.regular(None, None))
+
+    def test_sources_noise_lists_added_lines(self):
+        lines = ["# 文件头", "proxy-providers:", "  a:", "    url: x", "  # 备注", "", "  b:", "    url: y",
+                 "# 说明", "proxy-groups: []"]
+        # proxy-providers: 在第 2 行（从 0 起是 1），分组规则段从第 10 行开始；地址在第 4、8 行。
+        self.assertEqual(tool.sources_noise(lines, 1, 10, {"a": 3, "b": 7}), [5, 6, 9])
+        clean = [line for number, line in enumerate(lines) if number not in (4, 5, 8)]
+        self.assertEqual(tool.sources_noise(clean, 1, 7, {"a": 3, "b": 5}), [])
 
     def test_loader_rejects_duplicate_keys_and_accepts_merge_keys(self):
         self.assertEqual(tool.load("a: 1\nb:\n  - x\n"), {"a": 1, "b": ["x"]})

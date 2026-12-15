@@ -18,6 +18,8 @@ CHECKS = {
 PRIVATE = re.compile(
     r"(?i)(?:^|/)(?:(?:local|providers|profiles|private|cache|input|output|backup|backups|"
     r"flclash|mihomo|订阅来源)/|(?:base|secrets|policy|merge[^/]*|[^/]+\.local)\.ya?ml$"
+    # Merge 文件的任何变体：Merge.yaml.bak、Merge.bak.yaml、Merge.yml.orig
+    r"|merge[^/]*\.ya?ml[^/]*$"
     r"|secrets\.[^/]+$|subscription\.txt$)"
     r"|\.(?:db|sqlite3?)(?:-(?:wal|shm|journal))?$|\.(?:db|sqlite3?|json)$"
 )

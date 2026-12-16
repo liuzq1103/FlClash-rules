@@ -1,6 +1,6 @@
 # FlClash 单订阅与多订阅分流
 
-1.3.0 使用一份 [dist/override.js](dist/override.js) 支持单订阅和 2–16 份订阅。原 `gw + nano` 配置可以原样使用。三家订阅或同一家有两个账号时，按[多订阅填写示例](#多订阅填写示例)设置来源和用途。脚本不会读取其他已安装订阅。
+1.4.0 使用一份 [dist/override.js](dist/override.js) 支持单订阅和 2–16 份订阅。原 `gw + nano` 配置可以原样使用。三家订阅或同一家有两个账号时，按[多订阅填写示例](#多订阅填写示例)设置来源和用途，并可按需开启 `bulk-auto-fallback: true` 让 GitHub 在主大流量来源不可用时自动回退到备用来源。脚本不会读取其他已安装订阅。
 
 > 请先预览并保留原配置。实际客户端导入、重启后的选择恢复、真实来源的探测结果尚未验证。若脚本未成功执行，请勿依赖本文的保护措施。
 
@@ -23,7 +23,7 @@
 
 ## 多订阅填写示例
 
-**两个 GW 账号加 nano**。在 [base.example.yaml](base.example.yaml) 末尾单独复制三源示例，每行去掉开头的 `# `，保留缩进。用 `gw1`、`gw2`、`nano` 各填一个不同的地址。不要写两次 `gw`，解析 YAML 时可能只留下最后一个。节点会显示为 `[gw1] US-01` 和 `[gw2] US-01`，两份缓存也各自独立。
+**两个 GW 账号加 nano**。在 [base.example.yaml](base.example.yaml) 末尾从 `# x-flclash-multisub: true` 一行起复制三源示例，每行去掉开头的 `# `，保留缩进。用 `gw1`、`gw2`、`nano` 各填一个不同的地址。不要写两次 `gw`，解析 YAML 时可能只留下最后一个。节点会显示为 `[gw1] US-01` 和 `[gw2] US-01`，两份缓存也各自独立。
 
 以下策略与 `proxy-providers` 同级。保留示例第一行的启用开关、空分组和末条 `MATCH,REJECT`。只需修改本机 YAML，无需调整脚本。
 
@@ -37,13 +37,14 @@ x-flclash-policy:
 
 - **AI、Google 和 Scholar** 优先使用 `gw1` 的健康美国节点，再尝试 `gw2`。两个来源都没有合格节点时拒绝连接。即便 `nano` 有美国节点，也不会借用。
 - **视频与大流量下载** 默认使用 `nano`。只在 `nano` 内测速，空池拒绝，仍可手选 `DIRECT`。若偶尔想手选第二个 GW，把 `bulk-manual` 改为 `[nano, gw2]`。这不会开启自动切换。
+- **GitHub 自动回退（可选）**：当 `nano` 不稳定、空池或全部节点探测失败时，若希望 GitHub 自动切到备用 GW 并在 `nano` 恢复后自动切回，将 `bulk-manual` 列出至少两个来源（例如 `[nano, gw1, gw2]`）并把 `bulk-auto-fallback` 设为 `true`。此时脚本会生成顶层 `GitHub` 组和 `大流量自动回退`：4 条 GitHub 域名（`github.com`、`githubusercontent.com`、`githubassets.com`、`github.io`）改走 `GitHub`（默认 `大流量自动回退`，正常时按顺序选 `nano` 内首个存活节点，不比较延迟，也可在 `GitHub` 组手选 `大流量-nano` 测速）；YouTube、`dl.google.com`、Hugging Face 和 Docker 仍留在 `大流量`（默认仍是 `大流量-nano` 测速，不会自动消耗 GW，但多了一个手选的 `大流量自动回退`）。升级并重新导入后请核对客户端中 `大流量` 与 `GitHub` 的当前选项。
 - **三家不同服务商** 也按同样方式填写。比如把 `gw2` 换成 `backup`，须同时修改 `proxy-providers` 的键和所有引用。若第三家只用于下载，把它放入 `bulk-manual` 即可。若只有两份 GW，可用 `ai-priority: [gw1, gw2]`、`bulk-default: gw2`、`bulk-manual: [gw2]`，删除 `nano` 来源，保留 `bulk-auto-fallback: false`。
 - **增加或移除来源** 时从原始基座改起，随后重新预览。已生成结果里的组与策略必须一致。直接改输出中的列表会被拒绝。
 
 **检查填写是否有效**
 
 1. 每个来源键长 1–32 位，以小写英文字母开头，后续只用小写字母、数字、`-`、`_`。避开 `default`、`direct`、`con` 等保留名。完整限制见脚本 `RESERVED_SOURCE`。
-2. 策略四项都必填。两张名单各自非空、内部不重复，可互相重叠，合起来必须正好覆盖全部来源。`bulk-default` 必须等于 `bulk-manual` 首项，`bulk-auto-fallback` 只能是布尔值 `false`。不填整个策略时只接受 `gw` 和 `nano`。
+2. 策略四项都必填。两张名单各自非空、内部不重复，可互相重叠，合起来必须正好覆盖全部来源。`bulk-default` 必须等于 `bulk-manual` 首项，`bulk-auto-fallback` 为布尔值：`false` 保持不自动回退，`true` 时 `bulk-manual` 须至少列出 2 个来源。不填整个策略时只接受 `gw` 和 `nano`。
 3. 线上来源统一使用 `type: http` 和 HTTPS 地址。`interval` 如有设置，须为正整数秒。内核直连获取订阅，使用 `./providers/<来源键>.yaml` 缓存。自定义策略下 `proxy` 只能省略或写 `DIRECT`。不要自定义路径、过滤条件、请求头或代理链。
 4. 地址去重忽略主机名大小写、默认端口和片段，补齐缺省根路径，保留查询参数差异。脚本不联网，无法识别不同地址背后是否为同一服务。
 
@@ -53,7 +54,7 @@ x-flclash-policy:
 
 1. 在仓库根目录新建 `private/`，参照 [base.example.yaml](base.example.yaml) 写 `private/Merge.yaml`：启用开关、可选的策略和来源，随后是空分组和单条 `MATCH,REJECT`。地址仍只写在私有副本里，每个来源的 `url` 单独占一行，可以带引号和行尾注释。
 2. 执行 `python tools/refresh_merge.py`。工具在本机运行 `dist/override.js`，把结果写到 `proxy-providers:` 之后，摘要里的来源数应与文件一致。
-3. 把 `private/Merge.yaml` 作为普通文件配置导入，不选自定义配置，也不绑定脚本。预览里应有 `Ai+`、`学术访问`、`大流量`、`漏网之鱼`，`__flclashRules.applied` 为 `true`、`mode` 为 `multi-provider`，末条为 `MATCH,漏网之鱼`。
+3. 把 `private/Merge.yaml` 作为普通文件配置导入，不选自定义配置，也不绑定脚本。预览里应有 `Ai+`、`学术访问`、`大流量`、`漏网之鱼`（开启 `bulk-auto-fallback: true` 时另有 `GitHub`），`__flclashRules.applied` 为 `true`、`mode` 为 `multi-provider`，末条为 `MATCH,漏网之鱼`。
 
 文件分三段。`proxy-providers:` 之前是文件头，原样保留；从它到下一个顶层键是来源，地址所在行原样保留，其余由工具整理；再往后是分组和规则，全部由工具生成。前两段由使用者维护，第三段不要手改。生成之后在来源段里加的整行注释和空行同样不会保留，工具会停下并指出行号，说明请写在文件头。改了 `rules/` 或脚本后先执行 `python clash.py`，再重新生成并在客户端重新导入。`python tools/refresh_merge.py --check` 只检查是否最新，过期时返回 1，不写入。
 
@@ -66,7 +67,7 @@ x-flclash-extra-rules:
   - IP-CIDR,203.0.113.0/24,REJECT,no-resolve
 ```
 
-每条写成「类型,值,目标」。类型可用 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`；目标须为 `Ai+`、`学术访问`、`大流量`、`漏网之鱼`、`DIRECT` 或 `REJECT`，不能指向 `美国自动回退` 这样的内部子组。IP 规则须带掩码，只有 IP 规则可以带 `no-resolve`。域名只用 ASCII 字母、数字、点、连字符和下划线，每段以字母、数字或下划线开头和结尾；国际化域名写成 Punycode（`xn--…`）。关键字不能含空格或不可见字符。落盘时域名统一小写，网段写成网络地址。取值不合法、已被在前的脚本规则或另一条附加规则覆盖、条件与另一条附加规则重复的条目都会被拒绝，文件保持不变，原因直接打印在终端。判断覆盖时不区分域名大小写。
+每条写成「类型,值,目标」。类型可用 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`；目标须为 `Ai+`、`学术访问`、`大流量`、`漏网之鱼`、`GitHub`（仅开启 `bulk-auto-fallback: true` 时有效）、`DIRECT` 或 `REJECT`，不能指向 `美国自动回退`、`大流量自动回退` 这样的内部子组。IP 规则须带掩码，只有 IP 规则可以带 `no-resolve`。域名只用 ASCII 字母、数字、点、连字符和下划线，每段以字母、数字或下划线开头和结尾；国际化域名写成 Punycode（`xn--…`）。关键字不能含空格或不可见字符。落盘时域名统一小写，网段写成网络地址。取值不合法、目标组未在当前策略下生成、已被在前的脚本规则或另一条附加规则覆盖、条件与另一条附加规则重复的条目都会被拒绝，文件保持不变，原因直接打印在终端。判断覆盖时不区分域名大小写。
 
 **手工改动不会被悄悄覆盖。** 分组和规则在上次生成之后被改过时，工具停止并列出差异：手工加的规则、被删除或改动的脚本规则、被改动的分组、被调整的先后顺序，以及这一段里的注释、空行和写法改动（指出行号）。要保留的规则写进 `x-flclash-extra-rules` 后重试；确认可以丢弃时加 `--force`。脚本、来源或策略有变化而分组和规则没人动过时直接重新生成，两边都变过时同样要求 `--force`。唯一自动处理的是完全相同的重复规则行：它们不携带新信息，重新生成时并成一条，并在摘要里注明。文件里有重复的键（例如同一个来源写了两遍），或者同一个映射里写了两个 `<<` 合并键时，工具也会停止，不会像 YAML 默认那样悄悄丢掉前一个；合并多个锚点请写成 `<<: [*a, *b]`。
 
@@ -104,7 +105,7 @@ python tools/scan_secrets.py
 
 - `rules/index.yml` 确定公共规则顺序和客户端、服务器目标。编辑相应 `rules/*.yaml` 的 `payload`，例如在 `rules/academic.yaml` 中增加 `- DOMAIN-SUFFIX,journal.example`。不要在 payload 里写目标组。
 - `rules/index.yml` 的 `reject-when-unavailable` 只影响单源退化路径。新增以这些组为目标的规则时也须核对退化结果，并同步更新规则日志与测试。
-- `rules/multisub.yaml` 只影响多源。`exceptions` 在 Google 通配前转大流量，`bulk` 必须逐字对应 `rules/dev.yaml` 中已有的开发条件，`private` 放本地直连，`final` 是最后兜底。Scholar 在多源统一归入 Ai+。
+- `rules/multisub.yaml` 只影响多源。`exceptions` 在 Google 通配前转大流量，`bulk` 必须逐字对应 `rules/dev.yaml` 中已有的开发条件，`github` 为 `bulk` 的子集（开启 `bulk-auto-fallback: true` 时运行时改指 `GitHub` 组），`private` 放本地直连，`final` 是最后兜底。Scholar 在多源统一归入 Ai+。
 - `templates/override.js.tpl` 与 `clash.py` 是构建源。修改后重新构建并运行测试，检查 `git diff -- rules dist`。手改 `dist/override.js` 会在下次构建时被覆盖。
 - 将规则新增、删除、改目标和移动逐条记录在 [RULES-CHANGELOG.md](RULES-CHANGELOG.md)，写明源文件、生成物行号和原因。只暂存对应规则、生成物与规则日志，独立使用 `rules:` 提交。不要将私有配置纳入 Git。
 - `tests/` 保存回归与内核夹具，`reviews/` 保存独立审核与对账，`reports/` 保存清理与验证记录。详见 [设计](DESIGN.md)、[变更记录](CHANGELOG.md) 和 [设计偏离](DESIGN-DELTA.md)。
@@ -368,7 +369,7 @@ FlClash 的脚本是与订阅关联的，不要只在“工具 → 进阶配置 
 
 Scholar 的两条精确 `DOMAIN` 规则排在**所有** `Ai+` 规则之前是防御性设计：mihomo 首个匹配生效，`DOMAIN-SUFFIX,google.com` 因此不会遮蔽它们。两个组的默认成员相同（`Ai稳定选择`/`Ai测速备用`），实际出口一致；区别仅在于手动切换互相独立——为 ChatGPT 换 `Ai+` 节点时不会连带影响 Scholar。
 
-GitHub、Copilot、HuggingFace、Docker、Cursor 归在 `dev.yaml`：客户端与 AI 同走美国出口（GitHub API 限额更高、HF/Docker 更稳），服务器走 `Dev+` 可用香港或最快节点。
+GitHub、Copilot、HuggingFace、Docker、Cursor 归在 `dev.yaml`：单订阅下客户端与 AI 同走美国出口（GitHub API 限额更高、HF/Docker 更稳），多订阅下 GitHub/HF/Docker 按 `rules/multisub.yaml` 分别走 `大流量` 或 `GitHub`，服务器走 `Dev+` 可用香港或最快节点。
 
 ## 日常修改
 
@@ -392,7 +393,7 @@ payload:
 
 如果新增学术站偶尔出现 Cloudflare Challenge，仍放在 `academic.yaml`，先保持 `学术访问 = DIRECT`；验证循环时临时切换 `学术访问 = Ai+`。只有明确要求长期使用代理、且不依赖本地机构 IP 的科研服务才加入 `ai.yaml`。
 
-需要代理的开发服务（GitHub / HuggingFace / Docker / Cursor）放 `dev.yaml`；客户端自动走 `Ai+`，服务器自动走 `Dev+`，无需两处维护。
+需要代理的开发服务（GitHub / HuggingFace / Docker / Cursor）放 `dev.yaml`；单订阅下客户端走 `Ai+`（多订阅下按 `rules/multisub.yaml` 分流），服务器走 `Dev+`，无需两处维护。
 
 想让某个 rule-set 只进客户端或只进服务器，改 `index.yml` 的 `artifacts`；想让服务器用不同的策略组，改 `server-target`：
 

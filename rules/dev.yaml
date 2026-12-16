@@ -5,8 +5,8 @@
 # PROXY group) because large pulls and CI jobs benefit from a nearby exit.
 # The client compiles this rule-set with the Ai+ target so development traffic
 # shares one US exit with AI traffic: GitHub API rate limits are far higher from
-# a US IP, and HuggingFace/Docker stay reachable. GitHub Copilot rides along
-# here on purpose so it keeps the same exit as the rest of GitHub.
+# a US IP, and HuggingFace/Docker stay reachable. Single-source keeps Copilot on
+# Ai+ with GitHub; multi-source moves GitHub/HF/Docker out while Copilot stays Ai+.
 payload:
   # GitHub and code hosting
   - DOMAIN-SUFFIX,github.com

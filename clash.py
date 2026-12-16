@@ -874,10 +874,10 @@ def write_text_atomic(output_path, text):
 
 
 def expand_multi_rules(rule_sets, delta):
-    fields = {"exceptions", "bulk", "private", "final"}
+    fields = {"exceptions", "bulk", "github", "private", "final"}
     if not isinstance(delta, dict) or set(delta) != fields or delta["final"] != "MATCH,漏网之鱼":
         raise ConfigError("invalid multisub fields or final route")
-    for field in ("exceptions", "bulk", "private"):
+    for field in ("exceptions", "bulk", "github", "private"):
         entries = delta[field]
         if not isinstance(entries, list) or not entries:
             raise ConfigError(f"invalid multisub list: {field}")
@@ -895,6 +895,8 @@ def expand_multi_rules(rule_sets, delta):
                 raise ConfigError(f"invalid multisub condition in {field}")
         if len(entries) != len(set(entries)):
             raise ConfigError(f"duplicate multisub condition in {field}")
+    if not set(delta["github"]).issubset(set(delta["bulk"])):
+        raise ConfigError("multisub github entries must be a subset of bulk")
 
     bulk = set(delta["bulk"])
     result = []
@@ -937,7 +939,7 @@ def expand_multi_rules(rule_sets, delta):
     return result + [delta["final"]]
 
 
-def render_override_script(rule_sets, template_path=TEMPLATE_PATH, multi_rules=None):
+def render_override_script(rule_sets, template_path=TEMPLATE_PATH, multi_rules=None, multi_github=None):
     template_path = Path(template_path)
     if not template_path.is_file():
         raise ConfigError(f"extension template not found: {template_path}")
@@ -949,8 +951,12 @@ def render_override_script(rule_sets, template_path=TEMPLATE_PATH, multi_rules=N
         _expand_custom_rules(rule_sets, ARTIFACT_CLIENT), ensure_ascii=False, indent=2
     )
     script = template.replace(marker, rules_json)
+    delta = load_yaml(MULTI_RULES_PATH) if (multi_rules is None or multi_github is None) else None
     if multi_rules is None:
-        multi_rules = expand_multi_rules(rule_sets, load_yaml(MULTI_RULES_PATH))
+        multi_rules = expand_multi_rules(rule_sets, delta)
+    if multi_github is None:
+        expand_multi_rules(rule_sets, delta)
+        multi_github = list(delta["github"])
     multi_marker = "__MULTI_RULES_JSON__"
     if script.count(multi_marker) != 1:
         raise ConfigError("extension template must contain one multisub marker")
@@ -963,6 +969,10 @@ def render_override_script(rule_sets, template_path=TEMPLATE_PATH, multi_rules=N
         if ARTIFACT_CLIENT in group["artifacts"] and group.get("reject-when-unavailable")
     })
     script = script.replace(protection_marker, json.dumps(protected, ensure_ascii=False))
+    github_marker = "__MULTI_GITHUB_CONDITIONS_JSON__"
+    if script.count(github_marker) != 1:
+        raise ConfigError("extension template must contain one multisub github marker")
+    script = script.replace(github_marker, json.dumps(multi_github, ensure_ascii=False))
     if marker in script or "function main(config)" not in script:
         raise ConfigError("generated extension script is incomplete")
     return script.rstrip() + "\n"
@@ -1070,12 +1080,15 @@ def main(argv=None):
     try:
         rule_sets = load_rule_sets()
         rule_count = sum(len(rule_set["payload"]) for rule_set in rule_sets)
-        multi_rules = expand_multi_rules(rule_sets, load_yaml(MULTI_RULES_PATH))
+        delta = load_yaml(MULTI_RULES_PATH)
+        multi_rules = expand_multi_rules(rule_sets, delta)
         if args.check_rules:
             print(f"Rule validation passed: {rule_count} single, {len(multi_rules)} multi")
             return 0
 
-        script = render_override_script(rule_sets, multi_rules=multi_rules)
+        script = render_override_script(
+            rule_sets, multi_rules=multi_rules, multi_github=list(delta["github"])
+        )
         server_policy = render_server_policy(rule_sets)
         if args.check:
             if not DEFAULT_SCRIPT_OUTPUT.is_file():

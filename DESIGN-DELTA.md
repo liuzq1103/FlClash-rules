@@ -1,5 +1,17 @@
 # 设计偏离与兼容性变更
 
+## 2026-12-16 · 1.4.0 GitHub 故障自动回退（可选 `bulk-auto-fallback`）
+
+### 协同设计与对抗审查
+
+针对“GitHub 经大流量走 `nanoport`，当 `nanoport` 不稳定或无可用节点时无法连通”的问题，与 Claude (`group/minimax-first[1m]`) 完成两轮设计对账与内核源码/实测验证后，确立精简方案 C'：
+
+- **保持 4 个策略字段不变**：解锁 `bulk-auto-fallback` 为布尔值。为 `false`（含省略策略的旧双源）时，分组与规则与 1.3.0 完全一致，旧 1.3.0 输出可直接重入。为 `true` 时要求 `bulk-manual` 至少 2 个来源。
+- **按业务拆分容错与测速**：开启 `bulk-auto-fallback: true` 时新增直接 `use: bulk-manual` 的 `大流量自动回退`（`fallback`，`empty-fallback: REJECT`，204 探针）和第 5 位顶层 `GitHub` 组（默认首项 `大流量自动回退`，随后各 `大流量-<键>` 与 `DIRECT`）。仅将 `rules/multisub.yaml` 的 `github` 4 条规则在运行时改写为 `GitHub`；YouTube、`dl.google.com`、Hugging Face 和 Docker 仍留在 `大流量`（默认首项仍为 `大流量-<bulk-default>` 测速组，末尾 `DIRECT` 前追加 `大流量自动回退` 供手选），避免重度下载被动烧 GW 且保留最快节点测速。
+- **回退组 `timeout: 30000` 实测依据**：minimax 核对 Mihomo v1.19.34 `groupbase.go:onDialFailed` 与 `healthcheck.go:registerHealthCheckTask` 并实测证实，当节点接受 TCP 但挂死不回数据时，单次失败约 5.2 秒，若回退组沿用 `timeout: 5000` 会每次清空 `failedTimes` 计数、拖到约 315 秒定时探测才切换；改为 `timeout: 30000` 后仅扩大失败计数窗口（不改变来源 5000 ms 探测超时），第 6 次失败约 33 秒即触发探测并切至备用来源。
+- **运行期改写与工具边界**：`MULTI_RULES` 157 条与 `dist/override.js` 第 299 行不变量均保持不变，单源 131 条和 `dist/server-policy.yaml` 保持不变；因为 `RULES-CHANGELOG.md` 的表由 `test_rule_record.py` 按 `dist/override.js` 中的 `MULTI_RULES` 逐行核对，运行期条件改写记录于本文与 `CHANGELOG.md`。`tools/refresh_merge.py` 区分必选 `CORE_TARGETS` 与可选 `OPTIONAL_TARGETS`（`GitHub`），`read_extras` 校验附加规则目标组已实际生成。
+- **已知取舍与未验证项**：`fallback` 按顺序选首个存活节点而非延迟最低，开启后 GitHub 正常路径从“首源最快”变为“首源首个存活”，可在 `GitHub` 组手选 `大流量-<首源>` 切回测速。FlClash 图形界面 `store-selected` 与真实订阅节点延迟表现未验证。
+
 ## 2026-12-14 · 1.3.0 多订阅策略
 
 ### 双方定稿

@@ -163,7 +163,7 @@ class RefreshMergeTests(unittest.TestCase):
         self.assertEqual([group["name"] for group in data["proxy-groups"]][:4],
                          ["Ai+", "学术访问", "大流量", "漏网之鱼"])
         self.assertEqual(data["__flclashRules"], {
-            "applied": True, "version": "1.3.0", "mode": "multi-provider",
+            "applied": True, "version": "1.4.0", "mode": "multi-provider",
             "rules": len(data["rules"]), "warnings": [],
         })
         # __flclashMerge 记录附加规则、脚本输出的指纹和文件体的指纹，放在文件末尾。
@@ -618,6 +618,42 @@ class RefreshMergeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertNotEqual(yaml.safe_load(self.text())["proxy-groups"], groups)
         self.assertEqual(self.run_tool("--check").returncode, 0)
+
+    def test_bulk_auto_fallback_toggle_and_github_extra_target(self):
+        generated = self.generate()
+        # 开启 bulk-auto-fallback 且列出多个大流量来源：无须 --force 平滑重建，生成 GitHub 与大流量自动回退。
+        enabled = (generated
+                   .replace("  bulk-manual: [nano]\n", "  bulk-manual: [nano, gw1, gw2]\n", 1)
+                   .replace("  bulk-auto-fallback: false\n", "  bulk-auto-fallback: true\n", 1))
+        self.write(enabled)
+        result = self.run_tool()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        data = self.data()
+        self.assertEqual([g["name"] for g in data["proxy-groups"]][:5],
+                         ["Ai+", "学术访问", "大流量", "漏网之鱼", "GitHub"])
+        self.assertIn("大流量自动回退", [g["name"] for g in data["proxy-groups"]])
+        self.assertIn("DOMAIN-SUFFIX,github.com,GitHub", data["rules"])
+        self.assertIn("DOMAIN-SUFFIX,huggingface.co,大流量", data["rules"])
+        self.assertEqual(self.run_tool("--check").returncode, 0)
+
+        # 开启时允许个人附加规则指向 GitHub。
+        with_gh = add_extras(self.text(), "DOMAIN-SUFFIX,npmjs.org,GitHub")
+        self.write(with_gh)
+        result = self.run_tool()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.data()["rules"][-2:], ["DOMAIN-SUFFIX,npmjs.org,GitHub", FINAL])
+
+        # 关回 bulk-auto-fallback: false 但仍保留指向 GitHub 的附加规则：拒绝且不改文件，--force 也不绕过。
+        turned_off = self.text().replace("  bulk-auto-fallback: true\n", "  bulk-auto-fallback: false\n", 1)
+        self.assert_stops(turned_off, "未在当前策略下生成")
+        self.assert_stops(turned_off, "未在当前策略下生成", "--force")
+
+        # 基座未开启时写指向 GitHub 的附加规则：同样拒绝。
+        self.assert_stops(with_extras("DOMAIN-SUFFIX,npmjs.org,GitHub"), "未在当前策略下生成")
+
+        # 开启但大流量只有单个来源：多订阅校验拒绝。
+        single_bulk = BASE.replace("  bulk-auto-fallback: false\n", "  bulk-auto-fallback: true\n", 1)
+        self.assert_stops(single_bulk, "没有通过多订阅校验")
 
     def test_script_change_and_manual_edits(self):
         generated = self.generate()

@@ -297,6 +297,7 @@ const MULTI_RULES = [
   "MATCH,漏网之鱼"
 ];
 const REJECT_WHEN_UNAVAILABLE = ["Ai+", "学术搜索"];
+const MULTI_GITHUB_CONDITIONS = ["DOMAIN-SUFFIX,github.com", "DOMAIN-SUFFIX,githubusercontent.com", "DOMAIN-SUFFIX,githubassets.com", "DOMAIN-SUFFIX,github.io"];
 
 // 【自定义 1】给网站指定出口，或为某个子域名单独分流（CUSTOMIZE 1）
 //
@@ -868,9 +869,16 @@ const MULTI_KEY = "x-flclash-multisub";
 //   bulk-auto-fallback: false
 // 此例美国出口先 gw1，故障再尝试 gw2。nano 即使有美国节点也不会加入 AI 组。
 // 如需手动借用 gw2 下载，把 bulk-manual 改成 [nano, gw2]。首项必须与 bulk-default 一致。
+// 若需 GitHub 在 nano 无可用节点时自动回退到备用来源（故障后自动切回），把 bulk-manual 列出
+// 至少两个来源并设 bulk-auto-fallback: true；此时生成 GitHub 组与大流量自动回退，YouTube/HF/Docker
+// 仍保留在“大流量”默认测速组，避免不知情消耗 GW 额度，也可在大流量里手选自动回退。
 // 每个来源至少列在一张名单里，同一名单内不可重复。更改顺序后从原始基座重新执行覆写。
 const POLICY_KEY = "x-flclash-policy";
 const POLICY_FIELDS = ["ai-priority", "bulk-default", "bulk-manual", "bulk-auto-fallback"];
+const GITHUB_GROUP = "GitHub";
+const BULK_FALLBACK_GROUP = "大流量自动回退";
+const BULK_FALLBACK_TIMEOUT = 30000;
+const MULTI_GITHUB_SET = new Set(MULTI_GITHUB_CONDITIONS);
 const RESERVED_SOURCE = /^(?:constructor|prototype|tostring|valueof|hasownproperty|default|direct|reject|reject-drop|pass|pass-rule|compatible|global|con|prn|aux|nul|com[1-9]|lpt[1-9])$/;
 const EXCLUDED_TYPES = [...NON_PROXY_TYPES].join("|");
 // 仅允许基座需要的字段和脚本上次生成的字段。http 来源比 file 多允许 url、interval 和 proxy。
@@ -910,13 +918,16 @@ function readPolicy(config) {
     requireMulti(Array.isArray(list) && list.length > 0 && list.length <= keys.length &&
       list.every((key) => keys.includes(key)) && new Set(list).size === list.length);
   }
+  const bulkAutoFallback = policy["bulk-auto-fallback"];
   requireMulti(new Set([...ai, ...bulk]).size === keys.length &&
-    policy["bulk-default"] === bulk[0] && policy["bulk-auto-fallback"] === false);
+    policy["bulk-default"] === bulk[0] &&
+    typeof bulkAutoFallback === "boolean" &&
+    (!bulkAutoFallback || bulk.length >= 2));
   // 先消费来源前缀再判断地区，以免 [usa-west] 使日本节点入选。US_TOKEN 处理紧邻前缀的 US。
   // 自定义组的排除式跳过 [gw-sync-1]，保留分隔空格供 Traffic 等词匹配，也不会误删“美国·gw-reset”。
   // 旧双源沿用原过滤式和子组排列，保证 1.2 输出可直接重入。手选菜单始终按 bulk 的顺序显示。
   return {
-    keys, ai, bulk, custom, bulkGroups: custom ? bulk : ai,
+    keys, ai, bulk, custom, bulkAutoFallback, bulkGroups: custom ? bulk : ai,
     usFilter: coreFilter(`^\\[(?:${ai.join("|")})\\] (?:${US_TOKEN}|.*${AI_INCLUDE_SOURCE})`),
     exclude: custom ? coreFilter(`^\\[(?:${[...keys].sort().join("|")})\\].*${AI_EXCLUDE_SOURCE}`) : coreFilter(AI_EXCLUDE_SOURCE),
   };
@@ -1001,7 +1012,7 @@ function multiGroups(policy) {
   function select(name, ...proxies) {
     return { name, type: "select", proxies };
   }
-  function dynamic(name, use, american, type = "url-test") {
+  function dynamic(name, use, american, type = "url-test", timeoutOverride) {
     // 过滤后没有候选时返回 REJECT，避免退回直连。若列表非空但探测全失败，
     // 回退组仍可能尝试首项。排查时分别看候选列表和健康状态，两种情况的处理不同。
     const group = {
@@ -1010,24 +1021,35 @@ function multiGroups(policy) {
     };
     if (american) group.filter = policy.usFilter;
     // tolerance 只给 url-test，单位是毫秒。改变它不能让 fallback 优先选择延迟更低的来源。
-    // 下面的 interval 和 timeout 分别以秒和毫秒计。改 interval 会同时影响 AI 和大流量的自动组。
-    // 若只想把大流量组的探测间隔改为 10 分钟，可把 interval 的值改为 american ? 300 : 600。
+    // 下面的 interval 和 timeout 分别以秒和毫秒计。大流量自动回退单独使用 30000 毫秒失败计数窗口，
+    // 避免节点接受连接但不回数据时每次 5 秒超时都被清零计数、拖到 300 秒定时探测才切换。
     if (type === "url-test") group.tolerance = 50;
     if (type !== "select") Object.assign(group, {
       url: american ? AI_PROBE_URL : AI_PROBE_URL_BACKUP,
       "expected-status": american ? "200" : "204",
-      interval: 300, lazy: false, timeout: american ? 8000 : 5000,
+      interval: 300, lazy: false,
+      timeout: timeoutOverride !== undefined ? timeoutOverride : (american ? 8000 : 5000),
     });
     return group;
   }
-  return [
+  const bulkChoices = policy.bulk.map((key) => `大流量-${key}`);
+  const bulkSelect = policy.bulkAutoFallback
+    ? select("大流量", ...bulkChoices, BULK_FALLBACK_GROUP, "DIRECT")
+    : select("大流量", ...bulkChoices, "DIRECT");
+  const groups = [
     select(AI_GROUP, AI_STABLE_GROUP, AI_AUTO_GROUP),
     select(ACADEMIC_GROUP, "DIRECT", AI_GROUP),
-    // 大流量只在选定来源内测速，来源之间保持手选。即使只列一家，仍保留手选直连入口。
-    select("大流量", ...policy.bulk.map((key) => `大流量-${key}`), "DIRECT"),
+    // 大流量默认在首来源内测速，不自动跨来源消耗 GW 额度；开启 bulk-auto-fallback 时
+    // 追加“大流量自动回退”供手选，同时另设“GitHub”组默认使用自动回退。
+    bulkSelect,
     // 若希望未匹配流量默认走“大流量”，将下一行的选项顺序改成 "大流量", "DIRECT", AI_GROUP。
     // 保留 rules/multisub.yaml 末条 MATCH 指向“漏网之鱼”，才能继续在界面切换兜底出口。
     select(FALLBACK_GROUP, "DIRECT", "大流量", AI_GROUP),
+  ];
+  if (policy.bulkAutoFallback) {
+    groups.push(select(GITHUB_GROUP, BULK_FALLBACK_GROUP, ...bulkChoices, "DIRECT"));
+  }
+  groups.push(
     {
       // proxies 提供自动回退和每个 AI 来源的独立入口，use 再列出允许手选的美国节点。
       ...dynamic(AI_STABLE_GROUP, policy.ai, true, "select"),
@@ -1038,8 +1060,25 @@ function multiGroups(policy) {
     dynamic("美国自动回退", policy.ai, true, "fallback"),
     dynamic(AI_AUTO_GROUP, policy.ai, true),
     ...policy.ai.map((key) => dynamic(`美国·${key}`, [key], true)),
-    ...policy.bulkGroups.map((key) => dynamic(`大流量-${key}`, [key], false)),
-  ];
+  );
+  if (policy.bulkAutoFallback) {
+    // 直接按 bulk-manual 顺序检查节点，不嵌套 url-test；节点挂死时靠 30 秒失败窗口快速触发探测。
+    groups.push(dynamic(BULK_FALLBACK_GROUP, policy.bulk, false, "fallback", BULK_FALLBACK_TIMEOUT));
+  }
+  groups.push(...policy.bulkGroups.map((key) => dynamic(`大流量-${key}`, [key], false)));
+  return groups;
+}
+
+function multiRules(policy) {
+  if (!policy.bulkAutoFallback) return [...MULTI_RULES];
+  return MULTI_RULES.map((rule) => {
+    const parts = rule.split(",");
+    if (parts.length === 3 && parts[2] === "大流量" &&
+        MULTI_GITHUB_SET.has(`${parts[0]},${parts[1]}`)) {
+      return `${parts[0]},${parts[1]},${GITHUB_GROUP}`;
+    }
+    return rule;
+  });
 }
 
 // YAML 保存时可能重排对象字段。按键比较对象，按位置比较数组，保留规则顺序和来源优先级。
@@ -1075,8 +1114,27 @@ function validateMulti(config, policy) {
     requireMulti(leaf.type === "url-test" && !leaf.proxies && sameConfig(leaf.use, [key]));
   }
   const bulk = graph.get("大流量");
+  const bulkChoices = policy.bulk.map((key) => `大流量-${key}`);
+  const expectedBulkProxies = policy.bulkAutoFallback
+    ? [...bulkChoices, BULK_FALLBACK_GROUP, "DIRECT"]
+    : [...bulkChoices, "DIRECT"];
   requireMulti(bulk.type === "select" && !bulk.use &&
-    sameConfig(bulk.proxies, [...policy.bulk.map((key) => `大流量-${key}`), "DIRECT"]));
+    sameConfig(bulk.proxies, expectedBulkProxies));
+  if (policy.bulkAutoFallback) {
+    const github = graph.get(GITHUB_GROUP);
+    requireMulti(github && github.type === "select" && !github.use &&
+      sameConfig(github.proxies, [BULK_FALLBACK_GROUP, ...bulkChoices, "DIRECT"]));
+    const bulkFallback = graph.get(BULK_FALLBACK_GROUP);
+    requireMulti(bulkFallback && bulkFallback.type === "fallback" && !bulkFallback.proxies &&
+      sameConfig(bulkFallback.use, policy.bulk) &&
+      bulkFallback.filter === undefined && bulkFallback.tolerance === undefined &&
+      bulkFallback.url === AI_PROBE_URL_BACKUP &&
+      bulkFallback["expected-status"] === "204" &&
+      bulkFallback.interval === 300 && bulkFallback.lazy === false &&
+      bulkFallback.timeout === BULK_FALLBACK_TIMEOUT);
+  } else {
+    requireMulti(!graph.has(GITHUB_GROUP) && !graph.has(BULK_FALLBACK_GROUP));
+  }
   for (const key of policy.bulk) {
     const leaf = graph.get(`大流量-${key}`);
     requireMulti(leaf.type === "url-test" && !leaf.proxies && sameConfig(leaf.use, [key]));
@@ -1118,6 +1176,7 @@ function configureMulti(config) {
     (isMapping(config["rule-providers"]) && !Object.keys(config["rule-providers"]).length));
   const policy = readPolicy(config);
   const groups = multiGroups(policy);
+  const rules = multiRules(policy);
   const incoming = config["proxy-groups"] === undefined ? [] : config["proxy-groups"];
   // 初次输入要求组为空，规则仅有 MATCH,REJECT。再次执行时，除了成功标记，还要求规则和
   // 分组与本版生成结果完全一致，随后仍会复查来源。这样可防止只靠旧标记跳过校验。
@@ -1126,14 +1185,14 @@ function configureMulti(config) {
     Array.isArray(config.rules) && config.rules.length === 1 && config.rules[0] === "MATCH,REJECT";
   const prior = config.__flclashRules;
   requireMulti(base || (prior && prior.applied === true && prior.mode === "multi-provider" &&
-    sameConfig(config.rules, MULTI_RULES) && sameConfig(incoming, groups)));
+    sameConfig(config.rules, rules) && sameConfig(incoming, groups)));
   configureSources(config["proxy-providers"], policy);
   config.mode = "rule";
   config["proxy-groups"] = groups;
-  config.rules = [...MULTI_RULES];
+  config.rules = rules;
   validateMulti(config, policy);
   config.__flclashRules = {
-    applied: true, version: "1.3.0", mode: "multi-provider", rules: config.rules.length, warnings: [],
+    applied: true, version: "1.4.0", mode: "multi-provider", rules: config.rules.length, warnings: [],
   };
   return config;
 }

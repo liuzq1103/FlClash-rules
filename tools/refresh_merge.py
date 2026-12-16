@@ -47,7 +47,10 @@ SOURCE_FIELDS = ("type", "url", "interval", "proxy", "path", "override",
 EXTRA_TYPES = ("DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "IP-CIDR", "IP-CIDR6")
 IP_TYPES = {"IP-CIDR": 4, "IP-CIDR6": 6}
 # 附加规则只能指向使用者可以在界面上手选的业务组。指向内部子组会绕过手选，来源键改名后还会失效。
-EXTRA_TARGETS = ("Ai+", "学术访问", "大流量", "漏网之鱼")
+# GitHub 仅在开启 bulk-auto-fallback: true 时生成，read_extras 会核对它是否已实际生成。
+CORE_TARGETS = ("Ai+", "学术访问", "大流量", "漏网之鱼")
+OPTIONAL_TARGETS = ("GitHub",)
+EXTRA_TARGETS = CORE_TARGETS + OPTIONAL_TARGETS
 BUILTIN_TARGETS = ("DIRECT", "REJECT")
 # 域名只用 ASCII：每一段以字母、数字或下划线开头和结尾，可以只有一段（如 google）。
 # 内核按 Punycode 匹配主机名，国际化域名要写成 xn--… 的形式。
@@ -282,9 +285,13 @@ def read_extras(config, compiled):
     extras = [] if extras is None else extras
     require(isinstance(extras, list), f"{EXTRA_KEY} 必须是列表")
     script = [(rule, parse(rule)) for rule in compiled[RULES_KEY]]
+    generated_groups = {group["name"] for group in compiled[GROUPS_KEY]}
     seen, checked = set(), []
     for number, extra in enumerate(extras, 1):
         mine, rule = parse_extra(extra, number)
+        target = mine[2]
+        require(target not in OPTIONAL_TARGETS or target in generated_groups,
+                f"第 {number} 条附加规则的目标 {target} 未在当前策略下生成（需要开启 bulk-auto-fallback: true）：{rule}")
         condition = mine[:2] + (mine[3],)
         require(condition not in seen, f"第 {number} 条附加规则的条件重复：{rule}")
         seen.add(condition)
@@ -482,8 +489,8 @@ def build(text, force=False):
     config[GROUPS_KEY], config[RULES_KEY] = [], ["MATCH,REJECT"]
     compiled = render(config)
     require(list(compiled[PROVIDERS_KEY]) == list(url_lines), "脚本改动了来源列表")
-    require(set(EXTRA_TARGETS) <= {group["name"] for group in compiled[GROUPS_KEY]},
-            "脚本的顶层分组与 EXTRA_TARGETS 不一致，请先更新 tools/refresh_merge.py")
+    require(set(CORE_TARGETS) <= {group["name"] for group in compiled[GROUPS_KEY]},
+            "脚本的顶层分组与 CORE_TARGETS 不一致，请先更新 tools/refresh_merge.py")
     extras = read_extras(config, compiled)
     digest = fingerprint(compiled)
 
@@ -559,7 +566,7 @@ def build(text, force=False):
             + " 行是生成之后加进去的注释或空行，重新生成不会保留它们，已停止以免丢失。"
             "说明请写在文件头，或确认丢弃时加 --force 重试")
     require(force or not foreign, f"文件体有 {len(foreign)} 条工具无法复现的规则，已停止以免丢失。"
-            f"个人规则请写进文件头的 {EXTRA_KEY}，确认可以丢弃时加 --force 重试：\n  "
+            f"个人规则请写进文件头的 {EXTRA_KEY}；若刚改动过策略或脚本，确认可以丢弃时加 --force 重试：\n  "
             + "\n  ".join(show(rule) for rule in foreign))
     require(force or not missing, f"文件体有 {len(missing)} 条规则在上次生成后被删除或改动，已停止。"
             "它们由脚本生成，确认可以恢复时加 --force 重试：\n  " + "\n  ".join(missing))

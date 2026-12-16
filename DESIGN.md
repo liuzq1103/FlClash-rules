@@ -1,6 +1,6 @@
 # FlClash 多订阅设计
 
-2026-12-14 更新至 1.3.0。多源策略由 Astra 与 neon 商议并交叉复核，见 [1.3.0 设计与验证记录](DESIGN-DELTA.md)。此前双源设计见 [对账记录](reviews/CONSENSUS.md)。
+2026-12-16 更新至 1.4.0。多源策略由 Astra、neon 与 Claude (minimax group) 商议并交叉复核，见 [设计与验证记录](DESIGN-DELTA.md)。此前双源设计见 [对账记录](reviews/CONSENSUS.md)。
 
 ## 1. 兼容边界
 
@@ -10,15 +10,15 @@
 
 ## 2. 多源入口与重入
 
-`base.example.yaml` 提供双源与三源两份示例。用户在私有副本填写来源，以普通文件配置导入。保留首行开关，值必须为布尔值 `true`。开关与 `x-flclash-policy` 都缺省时走普通单订阅。仅有策略、来源不合规、夹带内联节点或非预期上游规则时拒绝。失败结果无可执行来源，只含 `MATCH,REJECT`，可重复运行。成功结果 `__flclashRules.mode` 为 `multi-provider`，版本为 `1.3.0`。保留无关 DNS、TUN 设置。重入时重新推导组和规则，对象字段按键比较，数组按位置比较。
+`base.example.yaml` 提供双源与三源两份示例。用户在私有副本填写来源，以普通文件配置导入。保留首行开关，值必须为布尔值 `true`。开关与 `x-flclash-policy` 都缺省时走普通单订阅。仅有策略、来源不合规、夹带内联节点或非预期上游规则时拒绝。失败结果无可执行来源，只含 `MATCH,REJECT`，可重复运行。成功结果 `__flclashRules.mode` 为 `multi-provider`，版本为 `1.4.0`。保留无关 DNS、TUN 设置。重入时重新推导组和规则，对象字段按键比较，数组按位置比较。
 
-省略策略只接受 `gw` 和 `nano`，保留旧版分组顺序和过滤器。显式策略接受 2–16 份来源，键符合 `^[a-z][a-z0-9_-]{0,31}$`，排除脚本、内核和 Windows 保留名。`ai-priority` 决定 AI 来源和回退顺序。`bulk-manual` 决定大流量手选顺序，第一项须与 `bulk-default` 相同。`bulk-auto-fallback` 固定为布尔值 `false`。只接受这四个字段，两张名单各自非空且无重复，允许重叠，并集必须恰好覆盖全部来源。
+省略策略只接受 `gw` 和 `nano`，保留旧版分组顺序和过滤器。显式策略接受 2–16 份来源，键符合 `^[a-z][a-z0-9_-]{0,31}$`，排除脚本、内核和 Windows 保留名。`ai-priority` 决定 AI 来源和回退顺序。`bulk-manual` 决定大流量手选与自动回退顺序，第一项须与 `bulk-default` 相同。`bulk-auto-fallback` 为布尔值：`false` 时保持 1.3.0 兼容行为（不自动回退、不拆组）；`true` 时要求 `bulk-manual` 至少 2 个来源，生成 `GitHub` 顶层组和 `大流量自动回退`。只接受这四个字段，两张名单各自非空且无重复，允许重叠，并集必须恰好覆盖全部来源。
 
 线上统一使用 `type: http` 配合 HTTPS。隔离测试使用 `type: file` 和相异的本地相对路径。禁止把真实地址、节点或异常原文写进脚本、报告或日志。脚本不联网、不读文件。来源由内核以 `proxy: DIRECT` 获取，节点按 `[来源键] ` 隔离重名。来源级排除公告和非代理类型。自定义组识别前缀后才扫描原名，避免键名中的地区或公告关键词干扰过滤。美国白名单不能证明实际地理位置。
 
 ## 3. 策略图
 
-下表为兼容模式。自定义时，AI 相关组仅使用 `ai-priority`，每个入选来源生成一个 `美国·<键>`。大流量仅按 `bulk-manual` 生成 `大流量-<键>`，保留最后的手选 `DIRECT`。即使各名单只有一个来源，也保留同一层级的组。
+下表为兼容模式（`bulk-auto-fallback: false`）。自定义时，AI 相关组仅使用 `ai-priority`，每个入选来源生成一个 `美国·<键>`。大流量仅按 `bulk-manual` 生成 `大流量-<键>`，保留最后的手选 `DIRECT`。开启 `bulk-auto-fallback: true` 时，新增 `大流量自动回退`（直接 `use: bulk-manual` 的 `fallback`，`timeout: 30000` 失败计数窗口）和顶层 `GitHub`（`select`，首项为 `大流量自动回退`，随后是各 `大流量-<键>` 与 `DIRECT`），同时在 `大流量` 中追加 `大流量自动回退` 供手选（位于 `DIRECT` 之前，默认首项仍为 `大流量-<bulk-default>` 测速组，避免视频/HF/Docker 误烧 GW）。即使各名单只有一个来源（仅 `false` 模式），也保留同一层级的组。
 
 | 组 | 类型与成员，首项为默认 |
 |---|---|
@@ -40,7 +40,7 @@
 
 1. 沿用拦截、优先直连。精确 `dl.google.com` 和视频清单转大流量，置于 Google 的四类宽泛后缀之前。
 2. 视频包括参考九项、`yt.be` 及 V9 的四个 Google 子域。仅将 `yt3.ggpht.com` 和 `yt3.googleusercontent.com` 两个头像主机列入，保留普通 `www.ggpht.com` 走 Ai+。
-3. 两条 Scholar 精确规则归 Ai+，位于 Google 通配之前。保留 AI 和 Google 其他规则。按原序将 GitHub、Hugging Face、Docker 八项转大流量，含 `github.io`，保留 Copilot、Sourcegraph 和 Cursor 走 Ai+。
+3. 两条 Scholar 精确规则归 Ai+，位于 Google 通配之前。保留 AI 和 Google 其他规则。按原序将 GitHub、Hugging Face、Docker 八项转大流量，含 `github.io`，保留 Copilot、Sourcegraph 和 Cursor 走 Ai+。开启 `bulk-auto-fallback: true` 时，运行时将 `rules/multisub.yaml` 中 `github` 列表的 4 条 GitHub 规则目标改写为 `GitHub`，Hugging Face 和 Docker 留在 `大流量`。
 4. 沿用学术访问、Tailscale、厂商直连。增加本地域名、回环、私网和链路本地直连，IP 规则带 `no-resolve`。最后 `MATCH,漏网之鱼`。不新增 Geo、运行时规则下载、通用最快或下载组。
 
 ## 5. 验收和参考稿差异

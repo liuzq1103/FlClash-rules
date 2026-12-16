@@ -1,5 +1,12 @@
 # 变更记录
 
+## 1.4.0 候选版 · 2026-12-16
+
+- 多源策略解锁 `bulk-auto-fallback` 为布尔值（保留 4 个策略字段不变）：为 `false`（含省略策略的旧双源）时输出与 1.3.0 完全一致且兼容旧产物重入；为 `true` 时要求 `bulk-manual` 至少列出 2 个来源。
+- 开启 `bulk-auto-fallback: true` 时新增直接 `use: bulk-manual` 的 `大流量自动回退`（`fallback`，204 探针，`empty-fallback: REJECT`，失败计数窗口 `timeout: 30000` 防止挂死节点拖到 300 秒才切换）和第 5 位顶层 `GitHub` 组（首项为 `大流量自动回退`，随后各 `大流量-<键>` 与 `DIRECT`）。
+- 运行时将 `rules/multisub.yaml` 中 `github` 列表的 4 条 GitHub 规则改指 `GitHub` 组；YouTube、`dl.google.com`、Hugging Face 与 Docker 仍留在 `大流量`（默认保持首源 `url-test` 测速不误烧 GW，末尾 `DIRECT` 前追加 `大流量自动回退` 供手选）。`MULTI_RULES` 157 条、单源 131 条与 `dist/server-policy.yaml` 保持不变。
+- `tools/refresh_merge.py` 区分必选与可选附加规则目标，开启 `bulk-auto-fallback: true` 时允许个人附加规则指向 `GitHub`，关闭时拒绝并提示，策略变更后手工改过的文件体停止提示补充说明。同步更新离线拓扑演示 `topology.html` 与全套回归及 Mihomo 内核测试。
+
 ## 1.3.0 候选版 · 2026-12-14
 
 - 新增 `x-flclash-policy`，支持 2–16 份订阅。可为两个 GW 账号分配不同的美国出口优先级，并让 nano 单独承担大流量。原双源配置无需修改。

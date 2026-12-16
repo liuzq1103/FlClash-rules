@@ -59,12 +59,15 @@ test("local test providers reject extra filters, dialer settings and mixed sourc
 const switchKey = fs.readFileSync(path.join(__dirname, "../base.example.yaml"), "utf8").split(":")[0];
 const policyKey = "x-flclash-policy";
 
-function custom(ai = ["gw1", "gw2"], bulk = ["nano"]) {
+function custom(ai = ["gw1", "gw2"], bulk = ["nano"], bulkAutoFallback = false) {
   const keys = [...new Set([...bulk, ...ai])];
   return {
     [switchKey]: true,
     [policyKey]: {
-      "ai-priority": ai, "bulk-default": bulk[0], "bulk-manual": bulk, "bulk-auto-fallback": false,
+      "ai-priority": ai,
+      "bulk-default": bulk[0],
+      "bulk-manual": bulk,
+      "bulk-auto-fallback": bulkAutoFallback,
     },
     "proxy-providers": Object.fromEntries(keys.map(key => [key, { type: "file", path: `./${key}.yaml` }])),
     "proxy-groups": [], rules: ["MATCH,REJECT"],
@@ -76,12 +79,14 @@ test("custom roles control every dynamic group, including shared and single-memb
     const before = structuredClone(input);
     const output = main(input);
     assert.deepEqual(input, before);
-    assert.equal(output.__flclashRules.version, "1.3.0");
+    assert.equal(output.__flclashRules.version, "1.4.0");
     assert.deepEqual(main(output), output);
     const groups = Object.fromEntries(JSON.parse(JSON.stringify(output["proxy-groups"])).map(group => [group.name, group]));
     const ai = input[policyKey]["ai-priority"];
     const bulk = input[policyKey]["bulk-manual"];
     assert.equal(Object.keys(groups).length, 7 + ai.length + bulk.length);
+    assert.equal(groups["GitHub"], undefined);
+    assert.equal(groups["大流量自动回退"], undefined);
     assert.deepEqual(groups["Ai稳定选择"].proxies, ["美国自动回退", ...ai.map(key => `美国·${key}`)]);
     for (const name of ["美国自动回退", "Ai稳定选择", "Ai测速备用"]) {
       assert.deepEqual(groups[name].use, ai);
@@ -93,6 +98,91 @@ test("custom roles control every dynamic group, including shared and single-memb
     for (const group of Object.values(groups)) {
       if (group.use) assert.equal(group["empty-fallback"], "REJECT");
     }
+  }
+});
+
+test("bulk-auto-fallback splits GitHub into a resilient group while keeping bulk default unchanged", () => {
+  const input = custom(["gw1", "gw2"], ["nano", "gw1", "gw2"], true);
+  const output = main(input);
+  assert.equal(output.__flclashRules.applied, true);
+  assert.equal(output.__flclashRules.version, "1.4.0");
+  assert.deepEqual(main(output), output);
+
+  // Legacy 1.3.0 output (bulk-auto-fallback: false) still re-enters 1.4.0 cleanly.
+  const legacy130 = main(custom());
+  legacy130.__flclashRules.version = "1.3.0";
+  const reentered = main(legacy130);
+  assert.equal(reentered.__flclashRules.applied, true);
+  assert.equal(reentered.__flclashRules.version, "1.4.0");
+
+  const plainOutput = JSON.parse(JSON.stringify(output));
+  const groups = Object.fromEntries(plainOutput["proxy-groups"].map(group => [group.name, group]));
+  assert.equal(plainOutput["proxy-groups"].length, 9 + 2 + 3);
+  assert.deepEqual(plainOutput["proxy-groups"].slice(0, 5).map(g => g.name), [
+    "Ai+", "学术访问", "大流量", "漏网之鱼", "GitHub",
+  ]);
+  assert.equal(groups["GitHub"].type, "select");
+  assert.equal(groups["GitHub"].use, undefined);
+  assert.deepEqual(groups["GitHub"].proxies, [
+    "大流量自动回退", "大流量-nano", "大流量-gw1", "大流量-gw2", "DIRECT",
+  ]);
+  assert.deepEqual(groups["大流量"].proxies, [
+    "大流量-nano", "大流量-gw1", "大流量-gw2", "大流量自动回退", "DIRECT",
+  ]);
+  const fb = groups["大流量自动回退"];
+  assert.equal(fb.type, "fallback");
+  assert.equal(fb.proxies, undefined);
+  assert.equal(fb.filter, undefined);
+  assert.equal(fb.tolerance, undefined);
+  assert.deepEqual(fb.use, ["nano", "gw1", "gw2"]);
+  assert.equal(fb["empty-fallback"], "REJECT");
+  assert.equal(fb["expected-status"], "204");
+  assert.equal(fb.interval, 300);
+  assert.equal(fb.lazy, false);
+  assert.equal(fb.timeout, 30000);
+
+  // Only the 4 GitHub domains move to GitHub; HF/Docker/YouTube stay on 大流量; Copilot stays on Ai+.
+  assert.equal(output.rules.length, 157);
+  for (const domain of ["github.com", "githubusercontent.com", "githubassets.com", "github.io"]) {
+    assert.ok(output.rules.includes(`DOMAIN-SUFFIX,${domain},GitHub`), domain);
+    assert.ok(!output.rules.includes(`DOMAIN-SUFFIX,${domain},大流量`), domain);
+  }
+  for (const domain of ["huggingface.co", "hf.co", "docker.io", "docker.com", "youtube.com"]) {
+    assert.ok(output.rules.includes(`DOMAIN-SUFFIX,${domain},大流量`), domain);
+  }
+  assert.ok(output.rules.includes("DOMAIN-SUFFIX,githubcopilot.com,Ai+"));
+
+  // Ai+ transitive closure remains strictly isolated from GitHub and bulk groups.
+  const aiVisited = new Set();
+  const queue = ["Ai+"];
+  while (queue.length) {
+    const name = queue.shift();
+    if (aiVisited.has(name)) continue;
+    aiVisited.add(name);
+    for (const member of groups[name].proxies || []) {
+      assert.ok(!["GitHub", "大流量", "大流量自动回退", "DIRECT", "REJECT"].includes(member), member);
+      if (groups[member]) queue.push(member);
+    }
+  }
+  assert.deepEqual([...aiVisited].sort(), [
+    "Ai+", "Ai测速备用", "Ai稳定选择", "美国·gw1", "美国·gw2", "美国自动回退",
+  ]);
+
+  // Tampering with fallback output or flipping policy in-place is rejected.
+  for (const mutate of [
+    cfg => cfg["proxy-groups"].find(g => g.name === "GitHub").proxies.reverse(),
+    cfg => cfg["proxy-groups"].find(g => g.name === "GitHub").proxies.shift(),
+    cfg => { cfg["proxy-groups"].find(g => g.name === "GitHub").use = ["nano"]; },
+    cfg => { cfg["proxy-groups"].find(g => g.name === "大流量").proxies.unshift("大流量自动回退"); },
+    cfg => { cfg["proxy-groups"].find(g => g.name === "大流量自动回退").timeout = 5000; },
+    cfg => { cfg["proxy-groups"].find(g => g.name === "大流量自动回退").use.reverse(); },
+    cfg => { cfg.rules[cfg.rules.indexOf("DOMAIN-SUFFIX,github.com,GitHub")] = "DOMAIN-SUFFIX,github.com,大流量"; },
+    cfg => { cfg.rules[cfg.rules.indexOf("DOMAIN-SUFFIX,huggingface.co,大流量")] = "DOMAIN-SUFFIX,huggingface.co,GitHub"; },
+    cfg => { cfg[policyKey]["bulk-auto-fallback"] = false; },
+  ]) {
+    const modified = structuredClone(output);
+    mutate(modified);
+    rejected(main(modified));
   }
 });
 
@@ -132,12 +222,18 @@ test("policy cannot silently become single-source or omit an explicit role", () 
     { "ai-priority": ["gw1"] }, { "ai-priority": ["gw1", "gw2", "missing"] },
     { "ai-priority": ["gw1", "gw2", "gw1"] }, { "bulk-manual": ["nano", "nano"] },
     { "bulk-manual": ["gw2", "nano"] }, { "bulk-default": "gw2" },
-    ...[true, "false", 0, null].map(value => ({ "bulk-auto-fallback": value })),
+    ...[true, "false", "true", 0, null].map(value => ({ "bulk-auto-fallback": value })),
   ]) {
     const input = custom();
     Object.assign(input[policyKey], change);
     rejected(main(input));
   }
+  // true with >= 2 bulk sources passes; true with mismatched bulk-default fails.
+  const ok = custom(["gw1", "gw2"], ["nano", "gw1"], true);
+  assert.equal(main(ok).__flclashRules.applied, true);
+  const badDefault = custom(["gw1", "gw2"], ["nano", "gw1"], true);
+  badDefault[policyKey]["bulk-default"] = "gw1";
+  rejected(main(badDefault));
 });
 
 test("source key syntax, reserved names and count limits", () => {

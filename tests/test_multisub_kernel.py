@@ -44,7 +44,7 @@ class Probe(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def fixture(single=False, ai=None):
+def fixture(single=False, ai=None, bulk=None, bulk_fallback=False):
     source = """
       const vm = require('node:vm');
       const src = require('node:fs').readFileSync('dist/override.js','utf8');
@@ -57,10 +57,13 @@ def fixture(single=False, ai=None):
       };
       if (process.argv[2]) {
         const ai = JSON.parse(process.argv[2]);
-        input['proxy-providers'] = Object.fromEntries(['nano', ...ai.slice().reverse()].map(
+        const bulk = process.argv[3] ? JSON.parse(process.argv[3]) : ['nano'];
+        const fb = process.argv[4] === 'true';
+        const keys = [...new Set([...bulk, ...ai.slice().reverse()])];
+        input['proxy-providers'] = Object.fromEntries(keys.map(
           key => [key, {type:'file', path:`./${key}.yaml`}]));
         input['x-flclash-policy'] = {
-          'ai-priority': ai, 'bulk-default':'nano', 'bulk-manual':['nano'], 'bulk-auto-fallback':false
+          'ai-priority': ai, 'bulk-default': bulk[0], 'bulk-manual': bulk, 'bulk-auto-fallback': fb
         };
       }
       console.log(JSON.stringify(main(input)));
@@ -69,6 +72,9 @@ def fixture(single=False, ai=None):
     args = ["node", "-e", source, flavor]
     if ai:
         args.append(json.dumps(ai))
+        if bulk is not None:
+            args.append(json.dumps(bulk))
+            args.append("true" if bulk_fallback else "false")
     config = json.loads(subprocess.check_output(args, cwd=ROOT))
     if config["__flclashRules"]["mode"] != ("provider" if single else "multi-provider"):
         raise AssertionError("fixture rejected")
@@ -98,7 +104,7 @@ class ExampleTests(unittest.TestCase):
                 self.assertEqual(source["url"], f"REPLACE_{key.upper()}_LOCALLY")
                 source["url"] = f"https://{key}.example.test/demo"
             output = run(config)
-            self.assertEqual(output["__flclashRules"]["version"], "1.3.0")
+            self.assertEqual(output["__flclashRules"]["version"], "1.4.0")
             groups = {group["name"]: group for group in output["proxy-groups"]}
             self.assertEqual(groups["美国自动回退"]["use"], order)
             self.assertEqual(groups["大流量"]["proxies"][0], "大流量-nano")
@@ -273,3 +279,32 @@ class KernelTests(unittest.TestCase):
         servers["gw"].healthy = True
         self.expect("美国自动回退", "now", "[gw] fixture US 01")
         self.expect("大流量", "now", "大流量-nano")
+
+    def test_bulk_auto_fallback_failover_and_recovery_keep_bulk_isolated(self):
+        self.config = fixture(ai=["gw1", "gw2"], bulk=["nano", "gw1", "gw2"], bulk_fallback=True)
+        servers = self.start({"gw1", "gw2"})
+        self.expect("GitHub", "now", "大流量自动回退")
+        self.expect("大流量", "now", "大流量-nano")
+        self.expect("大流量自动回退", "now", "[nano] fixture JP")
+        servers["nano"].healthy = False
+        self.expect("大流量自动回退", "now", "[gw1] fixture JP")
+        self.expect("大流量", "now", "大流量-nano")
+        servers["gw1"].healthy = False
+        self.expect("大流量自动回退", "now", "[gw2] fixture JP")
+        servers["nano"].healthy = True
+        self.expect("大流量自动回退", "now", "[nano] fixture JP")
+
+    def test_bulk_auto_fallback_empty_nano_and_all_empty_reject(self):
+        self.config = fixture(ai=["gw1", "gw2"], bulk=["nano", "gw1", "gw2"], bulk_fallback=True)
+        self.start({"gw1", "gw2"}, info_only={"nano"})
+        self.expect("大流量-nano", "all", ["REJECT"])
+        self.expect("大流量-nano", "now", "REJECT")
+        self.expect("大流量", "now", "大流量-nano")
+        self.expect("大流量自动回退", "now", "[gw1] fixture JP")
+
+    def test_bulk_auto_fallback_all_sources_empty_fails_closed(self):
+        self.config = fixture(ai=["gw1", "gw2"], bulk=["nano", "gw1", "gw2"], bulk_fallback=True)
+        self.start(set(), info_only={"nano", "gw1", "gw2"})
+        self.expect("大流量自动回退", "all", ["REJECT"])
+        self.expect("大流量自动回退", "now", "REJECT")
+        self.expect("GitHub", "now", "大流量自动回退")

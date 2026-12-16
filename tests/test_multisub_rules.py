@@ -39,6 +39,9 @@ class MultiRuleTests(unittest.TestCase):
         for key, value in [
             ("exceptions", ["DOMAIN,unused.invalid,DIRECT"]),
             ("bulk", ["DOMAIN-SUFFIX,github.com"] * 2),
+            ("github", []),
+            ("github", ["DOMAIN-SUFFIX,github.com"] * 2),
+            ("github", ["DOMAIN-SUFFIX,unused.invalid"]),
             ("private", ["IP-CIDR,127.0.0.0/8"]),
             ("unknown", []),
             ("final", "MATCH,DIRECT"),
